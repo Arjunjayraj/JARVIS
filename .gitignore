@@ -1,0 +1,34 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS metadata
+.DS_Store
+
+# Runtime logs, databases, TLS certificates & keys
+logs/*.log
+logs/*.log.*
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/*.sqlite*
+data/*.pem
+data/*.key
+data/*.crt
+data/*.csr
+data/*.pid
+
+# Local downloaded ML/voice models
+models/*
+!models/.gitkeep

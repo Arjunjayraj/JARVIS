@@ -1,0 +1,29 @@
+# ==============================================================================
+# JARVIS Python Dependencies (Phase 1: Foundation)
+# Additional dependencies will be appended upon approval in subsequent phases:
+#   - Phase 2: audio capture & local wake-word (sounddevice, numpy, sherpa-onnx, onnxruntime)
+#   - Phase 3: local STT/TTS (faster-whisper, piper-tts or standalone binary)
+#   - Phase 4: AI brain provider SDK (google-genai)
+#   - Phase 7: Android private VPN/TLS bridge (fastapi, uvicorn, websockets, cryptography)
+# ==============================================================================
+
+pydantic>=2.9,<3.0
+pydantic-settings>=2.5,<3.0
+python-dotenv>=1.0.1,<2.0
+psutil>=6.0,<7.0
+pytest>=8.3,<9.0
+
+# Phase 2: Local microphone input, VAD & universal wake-word detection
+numpy>=1.26,<3.0
+sounddevice>=0.5,<1.0
+onnxruntime>=1.19,<2.0
+sherpa-onnx>=1.10,<2.0
+sentencepiece>=0.2,<0.2.3
+
+# Phase 4: AI Brain (Gemini primary SDK; pin cryptography to prebuilt macOS x86_64/universal2 wheels)
+cryptography>=42,<49
+google-genai>=1.0,<2.0
+
+# Phase 7: Secure Android VPN/TLS companion bridge
+fastapi>=0.115,<1.0
+uvicorn>=0.32,<1.0
