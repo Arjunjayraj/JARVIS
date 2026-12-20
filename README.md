@@ -1,5 +1,7 @@
 # JARVIS — Personal AI Operating Assistant
 
+[![Architecture diagram of arjunjayraj/jarvis](https://gitdiagram.com/arjunjayraj/jarvis/diagram.png)](https://gitdiagram.com/arjunjayraj/jarvis?utm_source=readme&utm_medium=picture)
+
 A modular, privacy-first, voice-controlled AI operating assistant running locally on macOS (optimized for **Intel `x86_64` / 8 GB RAM**), featuring a universal local **"Jarvis"** wake word, offline Whisper speech-to-text, offline Piper neural text-to-speech, hybrid cloud/local AI reasoning, owner-only SQLite memory, allowlisted macOS automation, a private-VPN + TLS Android companion bridge, a macOS LaunchAgent background service, and a floating Iron Man HUD / Siri-like orb.
 
 For full specifications and security design, see **[PRD.md](PRD.md)**, **[TRD.md](TRD.md)**, and **[SECURITY.md](SECURITY.md)**.
