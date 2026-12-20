@@ -79,7 +79,7 @@ class EnergyVAD:
     def __init__(
         self,
         *,
-        min_rms: float = 0.0035,
+        min_rms: float = 0.0045,
         speech_multiplier: float = 2.5,
         hangover_frames: int = 4,
         noise_alpha: float = 0.05,
@@ -92,6 +92,7 @@ class EnergyVAD:
         self._initial_noise_floor = float(initial_noise_floor)
         self._noise_floor = float(initial_noise_floor)
         self._hangover_remaining = 0
+        self._recent_rms: deque[float] = deque(maxlen=35)
 
     @property
     def noise_floor(self) -> float:
@@ -100,6 +101,7 @@ class EnergyVAD:
     def reset(self) -> None:
         self._noise_floor = self._initial_noise_floor
         self._hangover_remaining = 0
+        self._recent_rms.clear()
 
     @staticmethod
     def compute_rms(frame: np.ndarray) -> float:
@@ -110,6 +112,17 @@ class EnergyVAD:
 
     def is_speech(self, frame_float32: np.ndarray) -> tuple[bool, float]:
         rms = self.compute_rms(frame_float32)
+        self._recent_rms.append(rms)
+
+        # Adapt floor upward when exposed to flat steady background/fan noise.
+        if len(self._recent_rms) == self._recent_rms.maxlen:
+            samples = np.fromiter(self._recent_rms, dtype=np.float32)
+            p15 = float(np.percentile(samples, 15))
+            p95 = float(np.percentile(samples, 95))
+            if p15 > self._noise_floor and (p95 / max(p15, 1e-6)) < 2.2:
+                self._noise_floor = max(self._noise_floor, p15)
+                self._hangover_remaining = 0
+
         threshold = max(self.min_rms, self._noise_floor * self.speech_multiplier)
         if rms >= threshold:
             self._hangover_remaining = self.hangover_frames
@@ -335,8 +348,8 @@ class MicrophoneListener:
         frame_iter: Iterator[tuple[np.ndarray, float, bool]],
         *,
         timeout_sec: float = 8.0,
-        silence_duration_sec: float = 1.2,
-        max_utterance_sec: float = 20.0,
+        silence_duration_sec: float = 0.75,
+        max_utterance_sec: float = 12.0,
         stop_event: threading.Event | None = None,
         pre_roll: np.ndarray | None = None,
     ) -> CapturedAudio:
@@ -346,11 +359,12 @@ class MicrophoneListener:
         elapsed_wait = 0.0
         elapsed_record = 0.0
         silence_accum = 0.0
+        peak_rms = 0.0
         speech_detected = False
         timed_out = False
         cancelled = False
 
-        for frame, _rms, is_speech in frame_iter:
+        for frame, rms, is_speech in frame_iter:
             if stop_event is not None and stop_event.is_set():
                 cancelled = True
                 break
@@ -360,6 +374,7 @@ class MicrophoneListener:
                 elapsed_wait += frame_sec
                 if is_speech:
                     speech_detected = True
+                    peak_rms = max(peak_rms, float(rms))
                     recorded.append(arr.copy())
                     elapsed_record += frame_sec
                     silence_accum = 0.0
@@ -369,7 +384,11 @@ class MicrophoneListener:
             else:
                 recorded.append(arr.copy())
                 elapsed_record += frame_sec
-                if is_speech:
+                peak_rms = max(peak_rms, float(rms))
+                active_speech = bool(is_speech) and (
+                    peak_rms < 0.015 or float(rms) >= max(self.vad.min_rms, peak_rms * 0.22)
+                )
+                if active_speech:
                     silence_accum = 0.0
                 else:
                     silence_accum += frame_sec

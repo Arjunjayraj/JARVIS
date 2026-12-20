@@ -122,6 +122,27 @@ def test_energy_vad_low_gain_macbook_mic() -> None:
     assert vad.is_speech(soft_speech)[0] is True
 
 
+def test_vad_adapts_to_steady_fan_noise_and_capture_does_not_hang() -> None:
+    vad = EnergyVAD()
+    fan_frame = np.full(FRAME_SAMPLES, 0.005, dtype=np.float32)
+    last_is_speech = True
+    for _ in range(45):
+        last_is_speech, _rms = vad.is_speech(fan_frame)
+    assert last_is_speech is False
+
+    listener = MicrophoneListener(sample_rate=SAMPLE_RATE, frame_samples=FRAME_SAMPLES)
+    speech_frame = np.full(FRAME_SAMPLES, 0.04, dtype=np.float32)
+    seq = [(speech_frame, 0.04, True)] * 6 + [(fan_frame, 0.005, True)] * 30
+    cap = listener.capture_utterance_from_frames(
+        iter(seq),
+        timeout_sec=3.0,
+        silence_duration_sec=0.5,
+        max_utterance_sec=12.0,
+    )
+    assert cap.speech_detected is True
+    assert cap.duration_sec < 2.0
+
+
 def test_rolling_audio_buffer_capacity_and_snapshot() -> None:
     buf = RollingAudioBuffer(max_duration_sec=0.5, sample_rate=100)
     assert buf.max_samples == 50
