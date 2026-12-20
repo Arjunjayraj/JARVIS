@@ -298,7 +298,12 @@ def create_bridge_app(
         await websocket.accept()
         try:
             while True:
-                data = await websocket.receive_json()
+                try:
+                    data = await websocket.receive_json()
+                except ValueError:
+                    await websocket.send_json({"type": "error", "detail": "Invalid JSON payload."})
+                    continue
+
                 allowed, _remaining = limiter.allow(f"ws:{session.device_id}")
                 if not allowed:
                     await websocket.send_json({"type": "error", "detail": "Rate limit exceeded."})
@@ -308,6 +313,11 @@ def create_bridge_app(
                 for_voice = bool(data.get("for_voice", True)) if isinstance(data, dict) else True
                 if not raw_text:
                     await websocket.send_json({"type": "error", "detail": "Text must not be empty."})
+                    continue
+                if len(raw_text) > 4000:
+                    await websocket.send_json(
+                        {"type": "error", "detail": "Text must be 4000 characters or fewer."}
+                    )
                     continue
 
                 res = brain.ask(raw_text, for_voice=for_voice)

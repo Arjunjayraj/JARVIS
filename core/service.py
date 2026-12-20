@@ -332,6 +332,13 @@ class LaunchAgentManager:
         launcher_exe: Path | None = None
         if self.app_bundle_path is not None:
             launcher_exe = build_app_bundle(self.app_bundle_path)
+            # Pre-compile native Swift HUD into support_dir so daemon wakes instantaneously.
+            try:
+                from ui.hud import ensure_hud_bundle
+
+                ensure_hud_bundle(self.support_dir, self.project_root)
+            except Exception as exc:
+                logger.warning("HUD pre-build skipped during install: %s", exc)
 
         payload = build_launchagent_plist(
             self.settings,
@@ -646,6 +653,7 @@ def run_daemon(
         from automation.macos import MacOSController
         from core.brain import JarvisBrain, create_llm_provider
         from memory.store import MemoryStore
+        from ui.hud import DEFAULT_HUD_SUPPORT_DIR, HUDController
         from voice.assistant import VoiceAssistantLoop
         from voice.listener import MicrophoneError
         from voice.stt import create_stt_engine
@@ -657,10 +665,14 @@ def run_daemon(
         target_tts = tts_engine if tts_engine is not None else settings.tts_engine
         llm = None if offline else create_llm_provider(settings, provider_override=provider)
         auto = MacOSController(settings, dry_run=dry_run) if enable_automation else None
+        hud = HUDController(
+            enabled=settings.hud_enabled,
+            support_dir=DEFAULT_HUD_SUPPORT_DIR,
+        )
 
         wake_phrases = normalize_wake_phrases(target_wake)
 
-        with MemoryStore(settings.resolve_path(settings.db_path)) as memory, create_wake_word_detector(
+        with hud, MemoryStore(settings.resolve_path(settings.db_path)) as memory, create_wake_word_detector(
             settings, wake_word=target_wake, engine=target_engine
         ) as detector:
             brain = JarvisBrain(
@@ -668,6 +680,7 @@ def run_daemon(
                 provider=llm,
                 memory=memory,
                 automation=auto,
+                hud=hud,
                 offline=offline,
                 auto_init_provider=False,
             )
@@ -733,9 +746,16 @@ def run_daemon(
             while not local_stop.is_set():
                 try:
                     loop.run_live(
-                        on_sleep=lambda reason: print(
-                            f"[DAEMON] Standby ({reason}); waiting for wake word.",
-                            flush=True,
+                        on_wake_detected=lambda det: hud.show_wake(det.keyword),
+                        on_state_change=lambda st, ut, at: hud.set_state(
+                            st, user_text=ut, assistant_text=at
+                        ),
+                        on_sleep=lambda reason: (
+                            hud.hide(),
+                            print(
+                                f"[DAEMON] Standby ({reason}); waiting for wake word.",
+                                flush=True,
+                            ),
                         ),
                         stop_event=local_stop,
                         enable_followup=True,

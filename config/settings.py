@@ -127,6 +127,10 @@ class Settings(BaseSettings):
         default=True,
         validation_alias=AliasChoices("JARVIS_WAKE_CHIME_ENABLED", "wake_chime_enabled"),
     )
+    hud_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("JARVIS_HUD_ENABLED", "hud_enabled"),
+    )
     stt_engine: str = Field(
         default="sherpa-whisper",
         validation_alias=AliasChoices("JARVIS_STT_ENGINE", "stt_engine"),
@@ -351,6 +355,7 @@ class Settings(BaseSettings):
             "wake_command_wait_sec": self.wake_command_wait_sec,
             "vad_min_rms": self.vad_min_rms,
             "wake_chime_enabled": self.wake_chime_enabled,
+            "hud_enabled": self.hud_enabled,
             "idle_unload_sec": self.idle_unload_sec,
             "stt_engine": self.stt_engine,
             "stt_model": self.stt_model,

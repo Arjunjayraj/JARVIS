@@ -22,6 +22,8 @@ from memory.commands import MemoryCommandHandler
 from memory.store import MemoryStore
 from security.audit import audit_event, redact_text
 from security.privacy import detect_sensitive_data, is_sensitive_text
+from ui.commands import HUDCommandHandler
+from ui.hud import HUDController
 from voice.assistant import LocalVoiceResponder
 
 logger = logging.getLogger("jarvis.core.brain")
@@ -490,6 +492,7 @@ class JarvisBrain:
         provider: BaseLLMProvider | None = None,
         memory: MemoryStore | None = None,
         automation: MacOSController | None = None,
+        hud: HUDController | None = None,
         session_id: str = "default",
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         offline: bool = False,
@@ -499,12 +502,14 @@ class JarvisBrain:
         self.settings = settings
         self.memory = memory
         self.automation = automation
+        self.hud = hud
         self.session_id = session_id
         self.system_prompt = system_prompt
         self.offline = bool(offline)
         self.use_local_fastpath = bool(use_local_fastpath)
         self._local = LocalVoiceResponder()
         self._memory_commands = MemoryCommandHandler(memory) if memory is not None else None
+        self._hud_commands = HUDCommandHandler(hud) if hud is not None else None
         self._automation_commands = (
             AutomationCommandHandler(automation) if automation is not None else None
         )
@@ -589,6 +594,19 @@ class JarvisBrain:
                     provider="memory",
                     model="sqlite",
                     latency_ms=mem_ms,
+                )
+
+        # Natural floating HUD layout commands ("minimize", "orb mode", "expand").
+        if self._hud_commands is not None:
+            hud_start = time.perf_counter()
+            hud_reply = self._hud_commands.try_handle(cleaned)
+            if hud_reply is not None:
+                hud_ms = round((time.perf_counter() - hud_start) * 1000.0, 2)
+                return BrainResponse(
+                    text=hud_reply,
+                    provider="ui",
+                    model="hud",
+                    latency_ms=hud_ms,
                 )
 
         # Controlled macOS automation commands (allowlist & sandbox enforced).

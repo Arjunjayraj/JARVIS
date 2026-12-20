@@ -288,6 +288,7 @@ class VoiceAssistantLoop:
         wake_keyword: str | None,
         is_followup: bool,
         on_turn: Callable[[VoiceTurn], None] | None,
+        on_state_change: Callable[[str, str | None, str | None], None] | None = None,
     ) -> tuple[VoiceTurn | None, bool]:
         if not captured.speech_detected or captured.samples.size == 0:
             return None, False
@@ -301,7 +302,14 @@ class VoiceAssistantLoop:
         if not command_text:
             return None, False
 
+        if on_state_change is not None:
+            on_state_change("thinking", command_text, None)
+
         reply_text = self.responder(command_text)
+
+        if on_state_change is not None:
+            on_state_change("speaking", command_text, reply_text)
+
         tts_res = self._get_tts().speak(reply_text, gate=self.gate)
         turn = VoiceTurn(
             wake_keyword=wake_keyword,
@@ -336,6 +344,7 @@ class VoiceAssistantLoop:
         frame_iter: Iterator[tuple[np.ndarray, float, bool]],
         *,
         on_wake_detected: Callable[[WakeWordDetection], None] | None = None,
+        on_state_change: Callable[[str, str | None, str | None], None] | None = None,
         on_turn: Callable[[VoiceTurn], None] | None = None,
         on_sleep: Callable[[str], None] | None = None,
         stop_event: threading.Event | None = None,
@@ -414,11 +423,16 @@ class VoiceAssistantLoop:
                     wake_keyword=detection.keyword,
                     is_followup=False,
                     on_turn=on_turn,
+                    on_state_change=on_state_change,
                 )
 
             # Siri/Alexa wake-only prompt: user paused right after "Hey Jarvis"
             if turn is None and (stop_event is None or not stop_event.is_set()):
+                if on_state_change is not None:
+                    on_state_change("speaking", None, WAKE_ONLY_PROMPT)
                 self._speak_wake_prompt()
+                if on_state_change is not None:
+                    on_state_change("listening", None, None)
                 followup_cap = self.listener.capture_utterance_from_frames(
                     frame_iter,
                     timeout_sec=float(self.settings.listen_timeout_sec),
@@ -430,6 +444,7 @@ class VoiceAssistantLoop:
                     wake_keyword=detection.keyword,
                     is_followup=False,
                     on_turn=on_turn,
+                    on_state_change=on_state_change,
                 )
 
             sleep_reason = "no_response" if turn is None else ("user_exit" if ended else "followup_timeout")
@@ -448,6 +463,8 @@ class VoiceAssistantLoop:
                 while stop_event is None or not stop_event.is_set():
                     if max_turns is not None and len(turns) >= max_turns:
                         break
+                    if on_state_change is not None:
+                        on_state_change("listening", None, None)
                     fu_cap = self.listener.capture_utterance_from_frames(
                         frame_iter,
                         timeout_sec=float(self.settings.followup_window_sec),
@@ -462,6 +479,7 @@ class VoiceAssistantLoop:
                         wake_keyword=None,
                         is_followup=True,
                         on_turn=on_turn,
+                        on_state_change=on_state_change,
                     )
                     if fu_turn is None:
                         sleep_reason = "no_response"
@@ -499,6 +517,7 @@ class VoiceAssistantLoop:
         self,
         *,
         on_wake_detected: Callable[[WakeWordDetection], None] | None = None,
+        on_state_change: Callable[[str, str | None, str | None], None] | None = None,
         on_turn: Callable[[VoiceTurn], None] | None = None,
         on_sleep: Callable[[str], None] | None = None,
         stop_event: threading.Event | None = None,
@@ -511,6 +530,7 @@ class VoiceAssistantLoop:
         return self.run_on_frames(
             frames,
             on_wake_detected=on_wake_detected,
+            on_state_change=on_state_change,
             on_turn=on_turn,
             on_sleep=on_sleep,
             stop_event=local_stop,

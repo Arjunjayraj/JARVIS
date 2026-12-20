@@ -830,6 +830,37 @@ def run_chat(
     return 0
 
 
+def run_hud_demo(settings: Settings | None = None) -> int:
+    """Preview the Iron Man floating HUD and Siri-like minimized circular orb."""
+    import time
+
+    from ui.hud import HUDController
+
+    cfg = settings if settings is not None else get_settings()
+    cfg.ensure_runtime_dirs()
+    configure_logging(cfg, enable_console=False)
+
+    print("Launching J.A.R.V.I.S. HUD demo (expanded -> orb -> expanded)...", flush=True)
+    with HUDController(enabled=True) as hud:
+        if not hud.start():
+            print("Failed to launch HUD helper.", file=sys.stderr)
+            return 1
+        hud.show_wake("hey jarvis")
+        hud.set_state("listening", user_text="Hey Jarvis", assistant_text="Yes? How can I help?")
+        time.sleep(3.5)
+        hud.set_state("thinking", user_text="Minimize your screen", assistant_text="Switching to orb mode…")
+        time.sleep(1.0)
+        hud.minimize()
+        hud.set_state("speaking", assistant_text="Minimized to orb mode.")
+        time.sleep(4.0)
+        hud.expand()
+        hud.set_state("listening", user_text="Expand screen", assistant_text="HUD restored.")
+        time.sleep(2.5)
+        hud.hide()
+    print("HUD demo complete.")
+    return 0
+
+
 def run_voice_assistant(
     settings: Settings | None = None,
     *,
@@ -842,6 +873,7 @@ def run_voice_assistant(
     enable_followup: bool = True,
     dry_run: bool = False,
     enable_automation: bool = True,
+    enable_hud: bool | None = None,
 ) -> int:
     """Start the full local Siri/Alexa-style voice assistant loop."""
     cfg = settings if settings is not None else get_settings()
@@ -852,6 +884,7 @@ def run_voice_assistant(
     from automation.macos import MacOSController
     from core.brain import JarvisBrain, create_llm_provider
     from memory.store import MemoryStore
+    from ui.hud import HUDController
     from voice.assistant import VoiceAssistantLoop, VoiceTurn
     from voice.listener import MicrophoneError
     from voice.stt import create_stt_engine
@@ -865,8 +898,10 @@ def run_voice_assistant(
     target_wake = wake_word if wake_word is not None else cfg.wake_word
     target_engine = engine if engine is not None else cfg.wake_word_engine
     target_tts = tts_engine if tts_engine is not None else cfg.tts_engine
+    use_hud = cfg.hud_enabled if enable_hud is None else bool(enable_hud)
     llm = None if offline else create_llm_provider(cfg, provider_override=provider)
     auto = MacOSController(cfg, dry_run=dry_run) if enable_automation else None
+    hud = HUDController(enabled=use_hud)
     ai_label = (
         f"{llm.provider_name} ({llm.model_name})"
         if llm is not None
@@ -874,6 +909,7 @@ def run_voice_assistant(
     )
 
     def _on_wake_detected(det: WakeWordDetection) -> None:
+        hud.show_wake(det.keyword)
         score_str = f"{det.score:.4f}" if det.score is not None else "n/a"
         print(
             f"\n[WAKE] Heard {det.keyword!r} ({det.engine}, score={score_str})",
@@ -890,6 +926,7 @@ def run_voice_assistant(
         )
 
     def _on_sleep(reason: str) -> None:
+        hud.hide()
         print(
             f"[SLEEP] Returning to low-power standby (reason={reason}) — say {target_wake!r} anytime.",
             flush=True,
@@ -898,7 +935,8 @@ def run_voice_assistant(
     print(
         f"Starting JARVIS in low-power standby (wake={target_wake!r}, kws={target_engine}, "
         f"stt={cfg.stt_engine} [on-demand], tts={target_tts} [on-demand], "
-        f"idle_unload={cfg.idle_unload_sec}s, ai={ai_label}, memory=sqlite)...",
+        f"idle_unload={cfg.idle_unload_sec}s, hud={'on' if use_hud else 'off'}, "
+        f"ai={ai_label}, memory=sqlite)...",
         flush=True,
     )
     wake_phrases = normalize_wake_phrases(target_wake)
@@ -910,7 +948,7 @@ def run_voice_assistant(
         flush=True,
     )
     try:
-        with MemoryStore(cfg.resolve_path(cfg.db_path)) as memory, create_wake_word_detector(
+        with hud, MemoryStore(cfg.resolve_path(cfg.db_path)) as memory, create_wake_word_detector(
             cfg, wake_word=target_wake, engine=target_engine
         ) as detector:
             brain = JarvisBrain(
@@ -918,6 +956,7 @@ def run_voice_assistant(
                 provider=llm,
                 memory=memory,
                 automation=auto,
+                hud=hud,
                 offline=offline,
                 auto_init_provider=False,
             )
@@ -931,6 +970,9 @@ def run_voice_assistant(
             )
             loop.run_live(
                 on_wake_detected=_on_wake_detected,
+                on_state_change=lambda st, ut, at: hud.set_state(
+                    st, user_text=ut, assistant_text=at
+                ),
                 on_turn=_on_turn,
                 on_sleep=_on_sleep,
                 max_turns=1 if once else None,
@@ -1108,6 +1150,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop and remove the JARVIS macOS LaunchAgent plist.",
     )
     parser.add_argument(
+        "--no-hud",
+        action="store_true",
+        help="Disable the floating Iron Man / J.A.R.V.I.S. HUD during --voice.",
+    )
+    parser.add_argument(
+        "--hud-demo",
+        action="store_true",
+        help="Preview the floating Iron Man HUD and Siri-like circular orb animation.",
+    )
+    parser.add_argument(
         "--provider",
         choices=("gemini", "openai", "anthropic", "ollama"),
         default=None,
@@ -1236,6 +1288,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_service_status()
     if args.service_uninstall:
         return run_service_action("uninstall")
+    if args.hud_demo:
+        return run_hud_demo()
     if args.ask is not None:
         return run_ask(
             args.ask,
@@ -1270,6 +1324,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_followup=not args.no_followup,
             dry_run=args.dry_run,
             enable_automation=not args.no_automation,
+            enable_hud=False if args.no_hud else None,
         )
     if args.listen_wake:
         return run_listen_wake(

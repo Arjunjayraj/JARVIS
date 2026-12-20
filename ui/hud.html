@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>J.A.R.V.I.S. HUD</title>
+<style>
+  :root {
+    --cyan: #00e5ff;
+    --cyan-soft: rgba(0, 229, 255, 0.35);
+    --blue: #2979ff;
+    --red-core: #ff3b4e;
+    --glass: rgba(5, 14, 24, 0.72);
+    --text: #e6fbff;
+    --muted: #8dd6e6;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+  }
+
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: transparent !important;
+    color: var(--text);
+  }
+
+  /* ================= EXPANDED IRON MAN HUD ================= */
+  #hud {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    border-radius: 18px;
+    overflow: hidden;
+    border: 1.5px solid rgba(0, 229, 255, 0.55);
+    box-shadow: 0 0 28px rgba(0, 229, 255, 0.28), inset 0 0 24px rgba(0, 229, 255, 0.10);
+    background-color: #02080d;
+    background-image: url("assets/jarvis_hud_bg.jpg");
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    transition: opacity 0.22s ease, transform 0.22s ease;
+  }
+
+  body.mode-orb #hud { display: none; }
+  body.mode-expanded #orb { display: none; }
+
+  /* Subtle dark vignette for crisp text readability */
+  #hud::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at 62% 55%, rgba(0, 229, 255, 0.06), rgba(0, 6, 12, 0.58) 80%);
+    pointer-events: none;
+  }
+
+  /* Subtle animated HUD scanline */
+  #hud::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, rgba(0, 229, 255, 0.55), transparent);
+    opacity: 0.45;
+    animation: scan 4.2s linear infinite;
+    pointer-events: none;
+  }
+
+  @keyframes scan {
+    0% { top: -2px; opacity: 0; }
+    10% { opacity: 0.45; }
+    90% { opacity: 0.45; }
+    100% { top: 100%; opacity: 0; }
+  }
+
+  /* Top control bar */
+  .topbar {
+    position: relative;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    background: linear-gradient(180deg, rgba(2, 12, 20, 0.85), rgba(2, 12, 20, 0.15));
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-title {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.28em;
+    color: var(--cyan);
+    text-shadow: 0 0 10px rgba(0, 229, 255, 0.75);
+  }
+
+  .status-pill {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--cyan-soft);
+    background: rgba(0, 32, 48, 0.75);
+    color: var(--cyan);
+    text-transform: uppercase;
+  }
+
+  body.state-listening .status-pill {
+    border-color: var(--cyan);
+    box-shadow: 0 0 12px rgba(0, 229, 255, 0.65);
+    animation: pillPulse 1.3s ease-in-out infinite;
+  }
+  body.state-thinking .status-pill {
+    border-color: #60a5fa;
+    color: #93c5fd;
+    box-shadow: 0 0 14px rgba(41, 121, 255, 0.75);
+    animation: pillPulse 0.7s ease-in-out infinite;
+  }
+  body.state-speaking .status-pill {
+    border-color: #7df9ff;
+    color: #ffffff;
+    box-shadow: 0 0 16px rgba(125, 249, 255, 0.9);
+    animation: pillPulse 0.9s ease-in-out infinite;
+  }
+
+  @keyframes pillPulse {
+    0%, 100% { opacity: 0.78; }
+    50% { opacity: 1; }
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .hud-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 229, 255, 0.5);
+    background: rgba(4, 24, 38, 0.72);
+    color: var(--cyan);
+    font-size: 14px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .hud-btn:hover {
+    background: rgba(0, 229, 255, 0.25);
+    box-shadow: 0 0 10px rgba(0, 229, 255, 0.65);
+    color: #fff;
+  }
+
+  /* Animated SVG rings over Iron Man chest arc reactor */
+  .chest-ring {
+    position: absolute;
+    left: 62.3%;
+    top: 75.5%;
+    width: 118px;
+    height: 118px;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  /* Animated SVG ring over bottom-left J.A.R.V.I.S. dial */
+  .dial-ring {
+    position: absolute;
+    left: 20.6%;
+    top: 77.2%;
+    width: 146px;
+    height: 146px;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .spin-slow { transform-origin: 50% 50%; animation: spinCW 10s linear infinite; }
+  .spin-rev  { transform-origin: 50% 50%; animation: spinCCW 7s linear infinite; }
+  body.state-thinking .spin-slow { animation-duration: 2.2s; }
+  body.state-thinking .spin-rev  { animation-duration: 1.6s; }
+  body.state-speaking .chest-ring { animation: reactorPulse 0.65s ease-in-out infinite alternate; }
+  body.state-listening .chest-ring { animation: reactorPulse 1.5s ease-in-out infinite alternate; }
+
+  @keyframes spinCW  { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes spinCCW { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+  @keyframes reactorPulse {
+    from { filter: drop-shadow(0 0 4px rgba(0, 229, 255, 0.45)); transform: translate(-50%, -50%) scale(0.97); }
+    to   { filter: drop-shadow(0 0 18px rgba(0, 229, 255, 0.95)); transform: translate(-50%, -50%) scale(1.06); }
+  }
+
+  /* Bottom transcript dock */
+  .transcript {
+    position: absolute;
+    z-index: 5;
+    left: 14px;
+    right: 14px;
+    bottom: 12px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--glass);
+    border: 1px solid rgba(0, 229, 255, 0.35);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 92px;
+    overflow: hidden;
+  }
+
+  .line {
+    font-size: 12.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .line.jarvis {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    margin-right: 6px;
+    color: var(--muted);
+  }
+  .line.jarvis .label { color: var(--cyan); }
+
+  /* ================= MINIMIZED SIRI-LIKE ROUND ORB ================= */
+  #orb {
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent !important;
+    cursor: pointer;
+  }
+
+  .orb-shell {
+    position: relative;
+    width: 106px;
+    height: 106px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 50%,
+      rgba(125, 249, 255, 0.92) 0%,
+      rgba(0, 188, 212, 0.45) 36%,
+      rgba(2, 22, 36, 0.92) 68%,
+      rgba(0, 10, 18, 0.98) 100%);
+    box-shadow:
+      0 0 18px rgba(0, 229, 255, 0.65),
+      0 0 38px rgba(0, 140, 255, 0.35),
+      inset 0 0 16px rgba(0, 229, 255, 0.55);
+    border: 1.5px solid rgba(0, 229, 255, 0.8);
+    transition: transform 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .orb-shell:hover {
+    transform: scale(1.05);
+    box-shadow: 0 0 26px rgba(0, 229, 255, 0.9), inset 0 0 20px rgba(125, 249, 255, 0.75);
+  }
+
+  .orb-svg {
+    position: absolute;
+    inset: -3px;
+    width: calc(100% + 6px);
+    height: calc(100% + 6px);
+    pointer-events: none;
+  }
+
+  .orb-label {
+    position: relative;
+    z-index: 2;
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.2em;
+    color: #ffffff;
+    text-shadow: 0 0 8px rgba(0, 229, 255, 1), 0 0 14px rgba(0, 120, 255, 0.9);
+    text-align: center;
+  }
+
+  body.state-listening .orb-shell { animation: orbBreath 1.4s ease-in-out infinite; }
+  body.state-thinking .orb-shell  {
+    box-shadow: 0 0 28px rgba(41, 121, 255, 0.95), 0 0 42px rgba(0, 229, 255, 0.55), inset 0 0 20px rgba(96, 165, 250, 0.85);
+    animation: orbBreath 0.7s ease-in-out infinite;
+  }
+  body.state-speaking .orb-shell  {
+    box-shadow: 0 0 32px rgba(125, 249, 255, 1), 0 0 46px rgba(0, 229, 255, 0.75), inset 0 0 24px rgba(255, 255, 255, 0.8);
+    animation: orbSpeak 0.55s ease-in-out infinite alternate;
+  }
+
+  @keyframes orbBreath {
+    0%, 100% { transform: scale(0.96); }
+    50%      { transform: scale(1.04); }
+  }
+  @keyframes orbSpeak {
+    from { transform: scale(0.95); }
+    to   { transform: scale(1.08); }
+  }
+</style>
+</head>
+<body class="mode-expanded state-listening">
+
+  <!-- EXPANDED IRON MAN HUD -->
+  <div id="hud">
+    <div class="topbar">
+      <div class="brand">
+        <span class="brand-title">J.A.R.V.I.S.</span>
+        <span id="statusPill" class="status-pill">Listening</span>
+      </div>
+      <div class="controls">
+        <button id="minBtn" class="hud-btn" title="Minimize to Siri orb">○</button>
+        <button id="closeBtn" class="hud-btn" title="Hide HUD">×</button>
+      </div>
+    </div>
+
+    <!-- Animated arc-reactor overlay on chest core -->
+    <svg class="chest-ring" viewBox="0 0 120 120">
+      <circle class="spin-slow" cx="60" cy="60" r="52" fill="none" stroke="rgba(0,229,255,0.75)" stroke-width="2" stroke-dasharray="18 10 6 10" />
+      <circle class="spin-rev"  cx="60" cy="60" r="42" fill="none" stroke="rgba(255,95,109,0.75)" stroke-width="1.8" stroke-dasharray="24 14" />
+    </svg>
+
+    <!-- Animated dial overlay on bottom-left J.A.R.V.I.S. dial -->
+    <svg class="dial-ring" viewBox="0 0 140 140">
+      <circle class="spin-slow" cx="70" cy="70" r="64" fill="none" stroke="rgba(0,229,255,0.6)" stroke-width="1.8" stroke-dasharray="8 6 22 8" />
+      <circle class="spin-rev"  cx="70" cy="70" r="54" fill="none" stroke="rgba(125,249,255,0.45)" stroke-width="1.4" stroke-dasharray="14 10" />
+    </svg>
+
+    <div class="transcript">
+      <div class="line you"><span class="label">YOU</span><span id="userText">Listening for your command…</span></div>
+      <div class="line jarvis"><span class="label">JARVIS</span><span id="assistantText">At your service. Say “minimize” for orb mode.</span></div>
+    </div>
+  </div>
+
+  <!-- MINIMIZED SIRI-LIKE ROUND ORB -->
+  <div id="orb" title="Click to expand J.A.R.V.I.S.">
+    <div class="orb-shell">
+      <svg class="orb-svg" viewBox="0 0 120 120">
+        <circle class="spin-slow" cx="60" cy="60" r="55" fill="none" stroke="#00e5ff" stroke-width="2.4" stroke-dasharray="22 8 10 8" />
+        <circle class="spin-rev"  cx="60" cy="60" r="46" fill="none" stroke="rgba(180,250,255,0.85)" stroke-width="1.6" stroke-dasharray="14 12" />
+        <circle class="spin-slow" cx="60" cy="60" r="36" fill="none" stroke="rgba(41,121,255,0.9)" stroke-width="1.5" stroke-dasharray="6 6" />
+      </svg>
+      <div class="orb-label">J.A.R.V.I.S.</div>
+    </div>
+  </div>
+
+<script>
+  const statusPill = document.getElementById("statusPill");
+  const userTextEl = document.getElementById("userText");
+  const assistantTextEl = document.getElementById("assistantText");
+
+  function postAction(action) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jarvis) {
+        window.webkit.messageHandlers.jarvis.postMessage({ action });
+      }
+    } catch (_) {}
+  }
+
+  document.getElementById("minBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    postAction("minimize");
+  });
+
+  document.getElementById("closeBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    postAction("hide");
+  });
+
+  // Expand orb on quick tap/click (ignore drags).
+  let downPos = null;
+  const orbEl = document.getElementById("orb");
+  orbEl.addEventListener("mousedown", (e) => { downPos = { x: e.screenX, y: e.screenY }; });
+  orbEl.addEventListener("mouseup", (e) => {
+    if (!downPos) return;
+    const dist = Math.hypot(e.screenX - downPos.x, e.screenY - downPos.y);
+    downPos = null;
+    if (dist < 6) postAction("expand");
+  });
+
+  window.jarvisUpdate = function(payload) {
+    if (!payload) return;
+    if (payload.mode === "orb") {
+      document.body.classList.remove("mode-expanded");
+      document.body.classList.add("mode-orb");
+    } else if (payload.mode === "expanded") {
+      document.body.classList.remove("mode-orb");
+      document.body.classList.add("mode-expanded");
+    }
+    if (payload.state) {
+      const allowedStates = ["listening", "thinking", "speaking", "standby"];
+      const safeState = String(payload.state).toLowerCase();
+      if (allowedStates.includes(safeState)) {
+        document.body.classList.remove("state-listening", "state-thinking", "state-speaking", "state-standby");
+        document.body.classList.add("state-" + safeState);
+        statusPill.textContent = safeState.toUpperCase();
+      }
+    }
+    if (typeof payload.user_text === "string" && payload.user_text.length > 0) {
+      userTextEl.textContent = payload.user_text;
+    }
+    if (typeof payload.assistant_text === "string" && payload.assistant_text.length > 0) {
+      assistantTextEl.textContent = payload.assistant_text;
+    }
+  };
+</script>
+</body>
+</html>
