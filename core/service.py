@@ -475,8 +475,6 @@ def run_daemon(
         llm = None if offline else create_llm_provider(settings, provider_override=provider)
         auto = MacOSController(settings, dry_run=dry_run) if enable_automation else None
 
-        stt = create_stt_engine(settings)
-        tts = create_tts_engine(settings, engine=target_tts)
         wake_phrases = normalize_wake_phrases(target_wake)
 
         with MemoryStore(settings.resolve_path(settings.db_path)) as memory, create_wake_word_detector(
@@ -539,19 +537,26 @@ def run_daemon(
             loop = VoiceAssistantLoop(
                 settings,
                 detector=detector,
-                stt=stt,
-                tts=tts,
+                stt_factory=lambda: create_stt_engine(settings),
+                tts_factory=lambda: create_tts_engine(settings, engine=target_tts),
                 responder=brain.respond_for_voice,
                 wake_phrases=wake_phrases,
             )
             print(
-                f"[DAEMON] JARVIS running (pid={os.getpid()}, wake={target_wake!r}, "
-                f"engine={target_engine}, tts={target_tts}).",
+                f"[DAEMON] JARVIS standby ready (pid={os.getpid()}, wake={target_wake!r}, "
+                f"engine={target_engine}, tts={target_tts}, idle_unload={settings.idle_unload_sec}s).",
                 flush=True,
             )
             while not local_stop.is_set():
                 try:
-                    loop.run_live(stop_event=local_stop, enable_followup=True)
+                    loop.run_live(
+                        on_sleep=lambda reason: print(
+                            f"[DAEMON] Standby ({reason}); waiting for wake word.",
+                            flush=True,
+                        ),
+                        stop_event=local_stop,
+                        enable_followup=True,
+                    )
                 except MicrophoneError as exc:
                     logger.warning("Microphone unavailable in daemon; retrying in 5s: %s", exc)
                     local_stop.wait(timeout=5.0)

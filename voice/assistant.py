@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Iterator
@@ -22,7 +24,7 @@ from voice.listener import (
     RollingAudioBuffer,
 )
 from voice.stt import BaseSpeechToText, strip_wake_word_prefix
-from voice.tts import BaseTextToSpeech
+from voice.tts import BaseTextToSpeech, ChimeKind, generate_chime, play_audio
 from voice.wake_word import (
     BaseWakeWordDetector,
     WakeWordDetection,
@@ -35,12 +37,17 @@ WAKE_ONLY_PROMPT = "Yes? How can I help?"
 GOODBYE_REPLY = "You're welcome. Call me anytime."
 
 _EXIT_PHRASES = (
+    "shut down listening",
     "stop listening",
+    "go to sleep",
     "never mind",
     "that's all",
     "thats all",
+    "turn off",
+    "standby",
     "goodbye",
     "good bye",
+    "sleep",
     "bye",
     "cancel",
     "thank you",
@@ -140,18 +147,30 @@ class VoiceAssistantLoop:
         self,
         settings: Settings,
         detector: BaseWakeWordDetector,
-        stt: BaseSpeechToText,
-        tts: BaseTextToSpeech,
+        stt: BaseSpeechToText | None = None,
+        tts: BaseTextToSpeech | None = None,
         *,
+        stt_factory: Callable[[], BaseSpeechToText] | None = None,
+        tts_factory: Callable[[], BaseTextToSpeech] | None = None,
         listener: MicrophoneListener | None = None,
         gate: AudioInputGate | None = None,
         responder: Callable[[str], str] | None = None,
         wake_phrases: list[str] | None = None,
     ) -> None:
+        if stt is None and stt_factory is None:
+            raise ValueError("Provide either stt or stt_factory.")
+        if tts is None and tts_factory is None:
+            raise ValueError("Provide either tts or tts_factory.")
+
         self.settings = settings
         self.detector = detector
-        self.stt = stt
-        self.tts = tts
+        self._stt = stt
+        self._tts = tts
+        self._stt_factory = stt_factory
+        self._tts_factory = tts_factory
+        self._owns_stt = stt is None
+        self._owns_tts = tts is None
+        self._last_active_mono: float | None = None
         self.listener = (
             listener
             if listener is not None
@@ -174,6 +193,51 @@ class VoiceAssistantLoop:
             sample_rate=self.listener.sample_rate,
         )
 
+    @property
+    def is_speech_loaded(self) -> bool:
+        return self._stt is not None or self._tts is not None
+
+    def _get_stt(self) -> BaseSpeechToText:
+        if self._stt is None:
+            assert self._stt_factory is not None
+            self._stt = self._stt_factory()
+        return self._stt
+
+    def _get_tts(self) -> BaseTextToSpeech:
+        if self._tts is None:
+            assert self._tts_factory is not None
+            self._tts = self._tts_factory()
+        return self._tts
+
+    @property
+    def stt(self) -> BaseSpeechToText:
+        return self._get_stt()
+
+    @property
+    def tts(self) -> BaseTextToSpeech:
+        return self._get_tts()
+
+    def _play_chime_fast(self, kind: ChimeKind) -> None:
+        if self._tts is not None:
+            self._tts.play_chime(kind, gate=self.gate)
+        else:
+            play_audio(generate_chime(kind, sample_rate=22050), 22050, gate=self.gate)
+
+    def unload_speech_models(self) -> bool:
+        """Unload lazily created STT/TTS models to free RAM during standby."""
+        unloaded = False
+        if self._owns_stt and self._stt is not None:
+            self._stt = None
+            unloaded = True
+        if self._owns_tts and self._tts is not None:
+            self._tts = None
+            unloaded = True
+        if unloaded:
+            gc.collect()
+            logger.info("Unloaded STT/TTS models for low-power standby.")
+            audit_event(action="voice_models_unloaded", actor="voice", status="ok", details={})
+        return unloaded
+
     def _process_command(
         self,
         captured: CapturedAudio,
@@ -185,7 +249,7 @@ class VoiceAssistantLoop:
         if not captured.speech_detected or captured.samples.size == 0:
             return None, False
 
-        stt_res = self.stt.transcribe(captured.samples, sample_rate=captured.sample_rate)
+        stt_res = self._get_stt().transcribe(captured.samples, sample_rate=captured.sample_rate)
         command_text = (
             strip_wake_word_prefix(stt_res.text, self.wake_phrases)
             if wake_keyword is not None
@@ -195,7 +259,7 @@ class VoiceAssistantLoop:
             return None, False
 
         reply_text = self.responder(command_text)
-        tts_res = self.tts.speak(reply_text, gate=self.gate)
+        tts_res = self._get_tts().speak(reply_text, gate=self.gate)
         turn = VoiceTurn(
             wake_keyword=wake_keyword,
             user_text=command_text,
@@ -230,16 +294,28 @@ class VoiceAssistantLoop:
         *,
         on_wake_detected: Callable[[WakeWordDetection], None] | None = None,
         on_turn: Callable[[VoiceTurn], None] | None = None,
+        on_sleep: Callable[[str], None] | None = None,
         stop_event: threading.Event | None = None,
         max_turns: int | None = None,
         enable_followup: bool = True,
     ) -> list[VoiceTurn]:
-        """Run the Siri/Alexa voice loop over a frame iterator."""
+        """Run the Siri/Alexa voice loop over a frame iterator with auto-sleep."""
         turns: list[VoiceTurn] = []
 
         for frame, _rms, _is_speech in frame_iter:
             if stop_event is not None and stop_event.is_set():
                 break
+
+            # Automatically unload lazily-created STT/TTS after idle standby timeout.
+            if (
+                self._last_active_mono is not None
+                and (self._owns_stt or self._owns_tts)
+                and self.is_speech_loaded
+                and (time.monotonic() - self._last_active_mono) >= float(self.settings.idle_unload_sec)
+            ):
+                self.unload_speech_models()
+                self._last_active_mono = None
+
             if self.gate.is_blocked():
                 continue
 
@@ -268,7 +344,7 @@ class VoiceAssistantLoop:
                 on_wake_detected(detection)
 
             if self.settings.wake_chime_enabled:
-                self.tts.play_chime("wake", gate=self.gate)
+                self._play_chime_fast("wake")
 
             pre_roll_audio = self.pre_roll.snapshot()
             captured = self.listener.capture_utterance_from_frames(
@@ -290,7 +366,7 @@ class VoiceAssistantLoop:
 
             # Siri/Alexa wake-only prompt: user paused right after "Hey Jarvis"
             if turn is None and (stop_event is None or not stop_event.is_set()):
-                self.tts.speak(WAKE_ONLY_PROMPT, gate=self.gate)
+                self._get_tts().speak(WAKE_ONLY_PROMPT, gate=self.gate)
                 followup_cap = self.listener.capture_utterance_from_frames(
                     frame_iter,
                     timeout_sec=float(self.settings.listen_timeout_sec),
@@ -304,17 +380,17 @@ class VoiceAssistantLoop:
                     on_turn=on_turn,
                 )
 
+            sleep_reason = "no_response" if turn is None else ("user_exit" if ended else "followup_timeout")
             if turn is not None:
                 turns.append(turn)
 
-            if max_turns is not None and len(turns) >= max_turns:
-                break
-
             # Alexa-style follow-up window without repeating wake word
             if (
-                enable_followup
+                turn is not None
+                and enable_followup
                 and not ended
                 and self.settings.followup_window_sec > 0
+                and (max_turns is None or len(turns) < max_turns)
                 and (stop_event is None or not stop_event.is_set())
             ):
                 while stop_event is None or not stop_event.is_set():
@@ -327,6 +403,7 @@ class VoiceAssistantLoop:
                         stop_event=stop_event,
                     )
                     if not fu_cap.speech_detected or fu_cap.timed_out or fu_cap.cancelled:
+                        sleep_reason = "followup_timeout"
                         break
                     fu_turn, fu_ended = self._process_command(
                         fu_cap,
@@ -335,10 +412,29 @@ class VoiceAssistantLoop:
                         on_turn=on_turn,
                     )
                     if fu_turn is None:
+                        sleep_reason = "no_response"
                         break
                     turns.append(fu_turn)
                     if fu_ended:
+                        sleep_reason = "user_exit"
                         break
+
+            # Automatically return to low-power standby when session ends or gets no response.
+            if stop_event is None or not stop_event.is_set():
+                if self.settings.wake_chime_enabled:
+                    self._play_chime_fast("done")
+                audit_event(
+                    action="voice_standby_entered",
+                    actor="voice",
+                    status="ok",
+                    details={"reason": sleep_reason},
+                )
+                if on_sleep is not None:
+                    on_sleep(sleep_reason)
+                self._last_active_mono = time.monotonic()
+                if self.settings.idle_unload_sec == 0:
+                    self.unload_speech_models()
+                    self._last_active_mono = None
 
             self.pre_roll.clear()
             self.detector.reset()
@@ -352,6 +448,7 @@ class VoiceAssistantLoop:
         *,
         on_wake_detected: Callable[[WakeWordDetection], None] | None = None,
         on_turn: Callable[[VoiceTurn], None] | None = None,
+        on_sleep: Callable[[str], None] | None = None,
         stop_event: threading.Event | None = None,
         max_turns: int | None = None,
         enable_followup: bool = True,
@@ -363,6 +460,7 @@ class VoiceAssistantLoop:
             frames,
             on_wake_detected=on_wake_detected,
             on_turn=on_turn,
+            on_sleep=on_sleep,
             stop_event=local_stop,
             max_turns=max_turns,
             enable_followup=enable_followup,

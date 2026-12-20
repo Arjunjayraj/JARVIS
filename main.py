@@ -885,18 +885,24 @@ def run_voice_assistant(
             flush=True,
         )
 
+    def _on_sleep(reason: str) -> None:
+        print(
+            f"[SLEEP] Returning to low-power standby (reason={reason}) — say {target_wake!r} anytime.",
+            flush=True,
+        )
+
     print(
-        f"Loading local voice models (wake={target_wake!r}, kws={target_engine}, "
-        f"stt={cfg.stt_engine}, tts={target_tts}, ai={ai_label}, memory=sqlite)...",
+        f"Starting JARVIS in low-power standby (wake={target_wake!r}, kws={target_engine}, "
+        f"stt={cfg.stt_engine} [on-demand], tts={target_tts} [on-demand], "
+        f"idle_unload={cfg.idle_unload_sec}s, ai={ai_label}, memory=sqlite)...",
         flush=True,
     )
-    stt = create_stt_engine(cfg)
-    tts = create_tts_engine(cfg, engine=target_tts)
     wake_phrases = normalize_wake_phrases(target_wake)
 
     print(
-        f"JARVIS voice assistant ready. Say {target_wake!r} "
-        f"(followup={'on' if enable_followup else 'off'}, once={once}). Press Ctrl+C to stop.",
+        f"JARVIS ready. Say {target_wake!r} to wake "
+        f"(auto-sleep on silence, followup={'on' if enable_followup else 'off'}, once={once}). "
+        "Press Ctrl+C to stop.",
         flush=True,
     )
     try:
@@ -914,14 +920,15 @@ def run_voice_assistant(
             loop = VoiceAssistantLoop(
                 cfg,
                 detector=detector,
-                stt=stt,
-                tts=tts,
+                stt_factory=lambda: create_stt_engine(cfg),
+                tts_factory=lambda: create_tts_engine(cfg, engine=target_tts),
                 responder=brain.respond_for_voice,
                 wake_phrases=wake_phrases,
             )
             loop.run_live(
                 on_wake_detected=_on_wake_detected,
                 on_turn=_on_turn,
+                on_sleep=_on_sleep,
                 max_turns=1 if once else None,
                 enable_followup=enable_followup and not once,
             )

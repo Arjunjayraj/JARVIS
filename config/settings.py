@@ -111,6 +111,12 @@ class Settings(BaseSettings):
         le=120,
         validation_alias=AliasChoices("JARVIS_FOLLOWUP_WINDOW_SEC", "followup_window_sec"),
     )
+    idle_unload_sec: int = Field(
+        default=60,
+        ge=0,
+        le=3600,
+        validation_alias=AliasChoices("JARVIS_IDLE_UNLOAD_SEC", "idle_unload_sec"),
+    )
     wake_chime_enabled: bool = Field(
         default=True,
         validation_alias=AliasChoices("JARVIS_WAKE_CHIME_ENABLED", "wake_chime_enabled"),
@@ -338,6 +344,7 @@ class Settings(BaseSettings):
             "vad_silence_sec": self.vad_silence_sec,
             "vad_min_rms": self.vad_min_rms,
             "wake_chime_enabled": self.wake_chime_enabled,
+            "idle_unload_sec": self.idle_unload_sec,
             "stt_engine": self.stt_engine,
             "stt_model": self.stt_model,
             "stt_cloud_fallback": self.stt_cloud_fallback,
