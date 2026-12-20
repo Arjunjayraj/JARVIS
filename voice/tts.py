@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
+import sys
+import tempfile
 import time
+import wave
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -23,6 +27,7 @@ from voice.models import PiperTtsModelFiles, resolve_piper_tts_model_files
 logger = logging.getLogger("jarvis.voice.tts")
 
 ChimeKind = Literal["wake", "done", "error"]
+_AFPLAY_PATH = Path("/usr/bin/afplay")
 
 
 @dataclass(frozen=True)
@@ -90,6 +95,88 @@ def split_sentences(text: str, *, min_chunk_chars: int = 25) -> list[str]:
     return chunks
 
 
+def condition_audio(
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    fade_in_ms: float = 8.0,
+    fade_out_ms: float = 12.0,
+    pad_end_ms: float = 80.0,
+) -> np.ndarray:
+    """Remove DC offset, clamp peaks, apply click-free fades, and pad trailing silence."""
+    arr = np.ascontiguousarray(np.asarray(samples, dtype=np.float32).reshape(-1))
+    if arr.size == 0 or sample_rate <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    # Remove DC offset and safely clamp peak amplitude to prevent digital clipping.
+    arr = arr - float(np.mean(arr))
+    arr = np.clip(arr, -0.98, 0.98).astype(np.float32, copy=True)
+
+    fade_in = min(arr.size // 2, max(1, int(round(sample_rate * fade_in_ms / 1000.0))))
+    if fade_in > 0:
+        ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in, dtype=np.float32)))
+        arr[:fade_in] *= ramp_in
+
+    fade_out = min(arr.size // 2, max(1, int(round(sample_rate * fade_out_ms / 1000.0))))
+    if fade_out > 0:
+        ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_out, dtype=np.float32)))
+        arr[-fade_out:] *= ramp_out
+
+    pad_samples = max(0, int(round(sample_rate * pad_end_ms / 1000.0)))
+    if pad_samples > 0:
+        arr = np.concatenate([arr, np.zeros(pad_samples, dtype=np.float32)])
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def _play_via_afplay(samples: np.ndarray, sample_rate: int) -> None:
+    """Play conditioned float32 audio through macOS native afplay via a 0600 temp WAV."""
+    pcm16 = np.clip(np.round(samples * 32767.0), -32768, 32767).astype("<i2")
+    tmp = tempfile.NamedTemporaryFile(prefix="jarvis_tts_", suffix=".wav", delete=False)
+    tmp_path = Path(tmp.name)
+    tmp.close()
+    try:
+        os.chmod(tmp_path, 0o600)
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(pcm16.tobytes())
+        proc = subprocess.Popen([str(_AFPLAY_PATH), str(tmp_path)])
+        try:
+            proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _play_samples(samples: np.ndarray, sample_rate: int) -> None:
+    """Condition and play mono float32 audio using afplay on macOS (avoids PortAudio conflict)."""
+    conditioned = condition_audio(samples, int(sample_rate))
+    if conditioned.size == 0:
+        return
+
+    if sys.platform == "darwin" and _AFPLAY_PATH.is_file():
+        _play_via_afplay(conditioned, int(sample_rate))
+        return
+
+    import sounddevice as sd
+
+    try:
+        sd.play(conditioned, samplerate=int(sample_rate), blocking=True)
+    except KeyboardInterrupt:
+        sd.stop()
+        raise
+
+
 def play_audio(
     samples: np.ndarray,
     sample_rate: int,
@@ -101,15 +188,9 @@ def play_audio(
     if arr.size == 0:
         return
 
-    import sounddevice as sd
-
     ctx = gate.speaking_context() if gate is not None else nullcontext()
     with ctx:
-        try:
-            sd.play(arr, samplerate=int(sample_rate), blocking=True)
-        except KeyboardInterrupt:
-            sd.stop()
-            raise
+        _play_samples(arr, int(sample_rate))
 
 
 class BaseTextToSpeech(ABC):
@@ -230,8 +311,6 @@ class PiperSherpaTTS(BaseTextToSpeech):
             sr = speech.sample_rate
         else:
             # Pipeline synthesis of the next sentence while playing the current one.
-            import sounddevice as sd
-
             ctx = gate.speaking_context() if gate is not None else nullcontext()
             total_duration = 0.0
             total_inf_ms = 0.0
@@ -246,12 +325,7 @@ class PiperSherpaTTS(BaseTextToSpeech):
                     total_inf_ms += speech.inference_ms
                     sr = speech.sample_rate
                     if speech.samples.size > 0:
-                        arr = np.ascontiguousarray(speech.samples, dtype=np.float32).reshape(-1)
-                        try:
-                            sd.play(arr, samplerate=speech.sample_rate, blocking=True)
-                        except KeyboardInterrupt:
-                            sd.stop()
-                            raise
+                        _play_samples(speech.samples, speech.sample_rate)
             speech = SynthesizedSpeech(
                 samples=np.zeros(0, dtype=np.float32),
                 sample_rate=sr,

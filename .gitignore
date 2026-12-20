@@ -32,3 +32,6 @@ data/*.pid
 # Local downloaded ML/voice models
 models/*
 !models/.gitkeep
+
+# Editor / IDE settings
+.vscode/

@@ -2,7 +2,7 @@
 
 A modular, privacy-first, voice-controlled AI operating assistant running locally on macOS (optimized for **Intel `x86_64` / 8 GB RAM**), featuring a universal local **"Jarvis"** wake word, offline Whisper speech-to-text, offline Piper neural text-to-speech, hybrid cloud/local AI reasoning, owner-only SQLite memory, allowlisted macOS automation, a private-VPN + TLS Android companion bridge, a macOS LaunchAgent background service, and a floating Iron Man HUD / Siri-like orb.
 
-For threat modeling, trust boundaries, and security audit details, see **[SECURITY.md](SECURITY.md)**.
+For full specifications and security design, see **[PRD.md](PRD.md)**, **[TRD.md](TRD.md)**, and **[SECURITY.md](SECURITY.md)**.
 
 ---
 
@@ -18,7 +18,7 @@ For threat modeling, trust boundaries, and security audit details, see **[SECURI
 ## Key Capabilities
 
 - **Universal Local Wake Word (`voice/wake_word.py`):** Open-vocabulary `sherpa-onnx` Zipformer KWS (int8, ~5.2 MB) detecting `"Jarvis"`, `"Hey Jarvis"`, `"Hello Jarvis"`, `"Hi Jarvis"`, `"Okay Jarvis"`, and embedded phrases 100% locally, with optional `openWakeWord` comparison/hybrid mode and half-duplex self-trigger protection.
-- **Offline Speech Pipeline (`voice/stt.py`, `voice/tts.py`, `voice/listener.py`):** Adaptive flat-noise VAD + rolling pre-roll buffer + offline `sherpa-onnx` Whisper (`tiny.en` int8) + offline Piper TTS (`en_US-lessac-medium`) with macOS `say` fallback and pipelined sentence playback.
+- **Offline Speech Pipeline (`voice/stt.py`, `voice/tts.py`, `voice/listener.py`):** Adaptive flat-noise VAD + rolling pre-roll buffer + offline `sherpa-onnx` Whisper (`tiny.en` int8) + offline Piper TTS (`en_US-lessac-medium`) with `condition_audio()` click-free fades, native macOS `/usr/bin/afplay` playback (avoiding PortAudio duplex contention), macOS `say` fallback, and pipelined sentence playback.
 - **Modular AI Brain (`core/brain.py`):** Primary **Google Gemini API** provider behind a swappable `BaseLLMProvider` abstraction supporting **Ollama**, **OpenAI**, and **Anthropic**, local fast-paths (time/date/system status), offline fallback, and `security/privacy.py` sensitive-data blocking before cloud calls.
 - **Persistent Local Memory (`memory/store.py`, `memory/commands.py`):** Owner-only (`0600`) SQLite database storing conversation history, facts/preferences (sensitive facts excluded from cloud context), and reminders.
 - **Controlled macOS Automation (`automation/macos.py`, `automation/commands.py`):** Strict app allowlist, HTTPS-only URL policy, canonical folder sandbox (`~/Documents`, `~/Desktop`), safe `osascript` volume/notifications, and `--dry-run` mode. Zero arbitrary shell execution, zero `sudo`.
@@ -147,7 +147,7 @@ chmod 600 .env
 
 - **Wake:** *"Jarvis"*, *"Hey Jarvis"*, *"Hello Jarvis"*, *"Hi Jarvis"*, *"Okay Jarvis"* (single-breath commands like *"Jarvis, what time is it?"* work directly).
 - **Sleep / Stop:** *"Go to sleep"*, *"Stop listening"*, *"Goodbye"*.
-- **HUD Layout:** *"Minimize"*, *"Orb mode"*, *"Siri mode"*, *"Expand screen"*, *"Maximize"*, *"Hide screen"*.
+- **HUD Layout:** *"Minimize"*, *"Minimize yourself"*, *"Reduce your size"*, *"Minimize into an orb"*, *"Orb mode"*, *"Siri mode"*, *"Expand yourself back"*, *"Maximize"*, *"Hide screen"*.
 - **Automation (allowlisted):** *"Open Visual Studio Code"*, *"Open website example.com"*, *"Set volume to 50%"*, *"Mute"*, *"List files in Documents"*, *"Create note summary saying Hello"*.
 - **Memory:** *"Remember that my project is called Jarvis"*, *"What is my project?"*, *"Remind me to finish my cloud project"*.
 

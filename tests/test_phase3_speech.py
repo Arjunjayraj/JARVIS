@@ -19,7 +19,7 @@ from voice.models import (
     resolve_whisper_model_files,
 )
 from voice.stt import SherpaWhisperSTT, resample_audio, strip_wake_word_prefix
-from voice.tts import PiperSherpaTTS
+from voice.tts import PiperSherpaTTS, condition_audio
 from voice.wake_word import SherpaWakeWordDetector, load_wav_float32
 
 
@@ -91,10 +91,10 @@ def test_tts_speak_enforces_audio_input_gate_and_chime() -> None:
     gate = AudioInputGate(cooldown_sec=0.1)
     observed_blocked: list[bool] = []
 
-    def _fake_play(samples: np.ndarray, samplerate: int, blocking: bool = True) -> None:
+    def _fake_play(samples: np.ndarray, sample_rate: int) -> None:
         observed_blocked.append(gate.is_blocked())
 
-    with patch("sounddevice.play", side_effect=_fake_play):
+    with patch("voice.tts._play_samples", side_effect=_fake_play):
         tts.play_chime("wake", gate=gate)
         assert observed_blocked[-1] is True
         assert gate.is_blocked() is True  # cooldown active
@@ -152,7 +152,7 @@ def test_voice_assistant_loop_end_to_end_and_wake_only_prompt() -> None:
         + _chunk_frames(q_time_16k, True)
         + _chunk_frames(silence, False)
     )
-    with patch("sounddevice.play"), patch.object(
+    with patch("voice.tts._play_samples"), patch.object(
         tts, "speak", side_effect=lambda text, **kw: (spoken_log_a.append(text), tts.synthesize(text))[1]
     ), SherpaWakeWordDetector(
         "light up",
@@ -190,7 +190,7 @@ def test_voice_assistant_loop_end_to_end_and_wake_only_prompt() -> None:
         + _chunk_frames(q_who_16k, True)
         + _chunk_frames(silence, False)
     )
-    with patch("sounddevice.play"), patch.object(
+    with patch("voice.tts._play_samples"), patch.object(
         tts, "speak", side_effect=lambda text, **kw: (spoken_log_b.append(text), tts.synthesize(text))[1]
     ), SherpaWakeWordDetector(
         "light up",
@@ -246,13 +246,27 @@ def test_tts_split_sentences_and_pipelined_speak() -> None:
     gate = AudioInputGate(cooldown_sec=0.1)
     played_during_block: list[bool] = []
 
-    def _fake_play(samples: np.ndarray, samplerate: int, blocking: bool = True) -> None:
+    def _fake_play(samples: np.ndarray, sample_rate: int) -> None:
         played_during_block.append(gate.is_blocked())
 
-    with patch("sounddevice.play", side_effect=_fake_play):
+    with patch("voice.tts._play_samples", side_effect=_fake_play):
         res = tts.speak(" ".join(parts), gate=gate)
 
     assert len(played_during_block) == 2
     assert all(played_during_block)
     assert res.duration_sec > 0.5
+
+
+def test_condition_audio_removes_clicks_and_pads_tail() -> None:
+    sr = 22050
+    raw = np.full(sr // 2, 1.35, dtype=np.float32)
+    raw[::2] = -0.85
+    out = condition_audio(raw, sr, fade_in_ms=8.0, fade_out_ms=12.0, pad_end_ms=80.0)
+
+    expected_pad = int(round(sr * 80.0 / 1000.0))
+    assert out.dtype == np.float32
+    assert out.size == raw.size + expected_pad
+    assert abs(float(out[0])) == 0.0
+    assert abs(float(out[-1])) == 0.0
+    assert float(np.max(np.abs(out))) <= float(np.float32(0.98))
 

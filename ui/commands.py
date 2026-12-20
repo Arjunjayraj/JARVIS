@@ -6,31 +6,49 @@ import re
 
 from ui.hud import HUDController
 
+# Skip informational questions about the word/concept rather than HUD commands.
+_RE_INFO_QUESTION = re.compile(
+    r"^(?:what|why|how|when|where|who|explain|define)\b",
+    re.IGNORECASE,
+)
+
+# Common HUD / self target words for conversational matching.
+_OPT_DET = r"(?:the|its|your|this|my)\s+"
+_OPT_TRAIL = r"(?:\s+(?:right(?:\s+now)?|now|please|back|already|again|for\s+me))*"
+
 _RE_MINIMIZE = re.compile(
-    r"^(?:please\s+)?(?:"
-    r"minimi[sz]e(?:\s+(?:the|its|your|this))?(?:\s+(?:screen|window|hud|view|yourself|it))?"
-    r"|shrink(?:\s+(?:the|its|your|this))?(?:\s+(?:screen|window|hud|it))?"
-    r"|make\s+(?:it|the\s+screen|your\s+screen|hud)\s+(?:small|smaller|round|an?\s+orb|tiny)"
-    r"|turn\s+(?:into|it\s+into)\s+(?:a\s+|an\s+)?(?:small\s+)?(?:round\s+)?(?:orb|circle|ball)"
-    r"|(?:go\s+to\s+|switch\s+to\s+)?(?:siri|orb|round|small|mini)\s+mode"
-    r")[\s.!?]*$",
+    r"(?:"
+    # "minimize" / "minimise" / "shrink" with optional self/HUD target or "into ..."
+    r"\b(?:minimi[sz]e|shrink)\b"
+    r"(?:\s+(?:you\s+)?(?:yourself|your\s+self|you|it|this|size|into\b|(?:the|its|your|this)\s+(?:screen|window|hud|view|interface|frontend|size)\b|screen\b|window\b|hud\b|view\b|interface\b|frontend\b|to\s+(?:a|an|the|small|tiny|round|orb|arc|orp|ort|circle|ball|dot|bubble)\b)"
+    r"|" + _OPT_TRAIL + r"[\s.!?]*$)"
+    # "reduce / decrease / lower your|the|its size"
+    r"|\b(?:reduce|decrease|lower)\s+" + _OPT_DET + r"size\b"
+    # "make yourself / it / the screen small|smaller|tiny|round|an orb|an arc"
+    r"|\bmake\s+(?:yourself|your\s+self|it|" + _OPT_DET + r"(?:screen|window|hud|view|interface|frontend))\s+(?:small|smaller|round|tiny|compact|mini|an?\s+(?:orb|arc|orp|ort|circle|ball|dot|bubble))\b"
+    # "turn/switch/change/go/collapse/fold (yourself/it) into (a) (small/round) orb|arc|orp|ort|circle|ball"
+    r"|\b(?:turn|switch|change|go|collapse|fold)(?:\s+(?:yourself|your\s+self|it))?\s+(?:into|to)\s+(?:(?:a|an|the)\s+)?(?:(?:small|round|tiny|mini)\s+)*(?:orb|arc|orp|ort|o\s+r\s+t|circle|ball|dot|bubble)\b"
+    # "(siri|orb|round|small|mini) mode"
+    r"|\b(?:siri|orb|round|small|mini)\s+mode\b"
+    r")",
     re.IGNORECASE,
 )
 
 _RE_EXPAND = re.compile(
-    r"^(?:please\s+)?(?:"
-    r"expand(?:\s+(?:the|its|your|this))?(?:\s+(?:screen|window|hud|view|it))?"
-    r"|maximi[sz]e(?:\s+(?:the|its|your|this))?(?:\s+(?:screen|window|hud|view|it))?"
-    r"|restore(?:\s+(?:the|its|your|this))?(?:\s+(?:screen|window|hud|view|it))?"
-    r"|(?:show|open)\s+(?:the\s+|your\s+)?(?:screen|hud|window|interface|frontend)"
-    r"|make\s+(?:it|the\s+screen|your\s+screen|hud)\s+(?:big|bigger|full)"
-    r"|(?:go\s+to\s+|switch\s+to\s+)?(?:full|big|expanded)\s+(?:mode|view|screen)"
-    r")[\s.!?]*$",
+    r"(?:"
+    r"\b(?:expand|maximi[sz]e|enlarge|restore)\b"
+    r"(?:\s+(?:you\s+)?(?:yourself|your\s+self|you|it|this|back|size|into\b|(?:the|its|your|this)\s+(?:screen|window|hud|view|interface|frontend|size)\b|screen\b|window\b|hud\b|view\b|interface\b|frontend\b|to\s+(?:full|big|large|expanded|normal)\b)"
+    r"|" + _OPT_TRAIL + r"[\s.!?]*$)"
+    r"|\b(?:increase|grow)\s+" + _OPT_DET + r"size\b"
+    r"|\b(?:show|open|bring\s+back)\s+(?:" + _OPT_DET + r")?(?:screen|hud|window|interface|frontend)\b"
+    r"|\bmake\s+(?:yourself|your\s+self|it|" + _OPT_DET + r"(?:screen|window|hud|view|interface|frontend))\s+(?:big|bigger|large|larger|full|normal)\b"
+    r"|\b(?:full|big|expanded|normal)\s+(?:mode|view|screen)\b"
+    r")",
     re.IGNORECASE,
 )
 
 _RE_HIDE = re.compile(
-    r"^(?:please\s+)?(?:hide|close)\s+(?:the\s+|its\s+|your\s+)?(?:screen|window|hud|interface|frontend)[\s.!?]*$",
+    r"\b(?:hide|close|dismiss)\s+(?:yourself|your\s+self|(?:" + _OPT_DET + r")?(?:screen|window|hud|interface|frontend|orb))\b",
     re.IGNORECASE,
 )
 
@@ -46,15 +64,18 @@ class HUDCommandHandler:
         if not cleaned:
             return None
 
-        if _RE_MINIMIZE.match(cleaned):
+        if _RE_INFO_QUESTION.match(cleaned):
+            return None
+
+        if _RE_MINIMIZE.search(cleaned):
             self.hud.minimize()
             return "Minimized to orb mode."
 
-        if _RE_EXPAND.match(cleaned):
+        if _RE_EXPAND.search(cleaned):
             self.hud.expand()
             return "Expanded the HUD."
 
-        if _RE_HIDE.match(cleaned):
+        if _RE_HIDE.search(cleaned):
             self.hud.hide()
             return "HUD hidden."
 
