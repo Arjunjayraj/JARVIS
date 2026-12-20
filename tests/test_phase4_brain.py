@@ -144,6 +144,7 @@ def test_gemini_provider_mocked_and_history_format() -> None:
 
     kwargs = fake_client.models.generate_content.call_args.kwargs
     assert kwargs["model"] == "gemini-2.5-flash"
+    assert kwargs["config"].thinking_config.thinking_budget == 0
     roles = [c.role for c in kwargs["contents"]]
     assert roles == ["user", "model", "user"]
 

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +64,30 @@ def generate_chime(kind: ChimeKind = "wake", sample_rate: int = 22050) -> np.nda
         )
     # Low single A4 tone for error
     return _tone_segment(440.0, 0.14, sample_rate, amp=0.18)
+
+
+def split_sentences(text: str, *, min_chunk_chars: int = 25) -> list[str]:
+    """Split text into natural sentence chunks for low-latency pipelined TTS playback."""
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    if not cleaned:
+        return []
+    raw_parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    chunks: list[str] = []
+    current = ""
+    for part in raw_parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        if not current:
+            current = piece
+        elif len(current) < min_chunk_chars:
+            current = f"{current} {piece}"
+        else:
+            chunks.append(current)
+            current = piece
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def play_audio(
@@ -190,16 +216,57 @@ class PiperSherpaTTS(BaseTextToSpeech):
         gate: AudioInputGate | None = None,
         speed: float | None = None,
     ) -> SynthesizedSpeech:
-        speech = self.synthesize(text, speed=speed)
-        if speech.samples.size > 0:
-            play_audio(speech.samples, speech.sample_rate, gate=gate)
+        cleaned = text.strip()
+        if not cleaned:
+            return self.synthesize("", speed=speed)
+
+        chunks = split_sentences(cleaned)
+        if len(chunks) <= 1:
+            speech = self.synthesize(cleaned, speed=speed)
+            if speech.samples.size > 0:
+                play_audio(speech.samples, speech.sample_rate, gate=gate)
+            total_duration = speech.duration_sec
+            total_inf_ms = speech.inference_ms
+            sr = speech.sample_rate
+        else:
+            # Pipeline synthesis of the next sentence while playing the current one.
+            import sounddevice as sd
+
+            ctx = gate.speaking_context() if gate is not None else nullcontext()
+            total_duration = 0.0
+            total_inf_ms = 0.0
+            sr = int(self._tts.sample_rate)
+            with ctx, ThreadPoolExecutor(max_workers=1) as pool:
+                current_future = pool.submit(self.synthesize, chunks[0], speed=speed)
+                for idx in range(len(chunks)):
+                    speech = current_future.result()
+                    if idx + 1 < len(chunks):
+                        current_future = pool.submit(self.synthesize, chunks[idx + 1], speed=speed)
+                    total_duration += speech.duration_sec
+                    total_inf_ms += speech.inference_ms
+                    sr = speech.sample_rate
+                    if speech.samples.size > 0:
+                        arr = np.ascontiguousarray(speech.samples, dtype=np.float32).reshape(-1)
+                        try:
+                            sd.play(arr, samplerate=speech.sample_rate, blocking=True)
+                        except KeyboardInterrupt:
+                            sd.stop()
+                            raise
+            speech = SynthesizedSpeech(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=sr,
+                duration_sec=round(total_duration, 3),
+                inference_ms=round(total_inf_ms, 2),
+                engine=self.engine_name,
+            )
 
         logger.info(
-            "TTS spoken engine=%s duration=%.2fs inference=%.1fms chars=%d",
+            "TTS spoken engine=%s duration=%.2fs inference=%.1fms chars=%d chunks=%d",
             self.engine_name,
             speech.duration_sec,
             speech.inference_ms,
-            len(text.strip()),
+            len(cleaned),
+            len(chunks),
         )
         audit_event(
             action="tts_spoken",
@@ -209,7 +276,7 @@ class PiperSherpaTTS(BaseTextToSpeech):
                 "engine": self.engine_name,
                 "duration_sec": speech.duration_sec,
                 "inference_ms": speech.inference_ms,
-                "char_count": len(text.strip()),
+                "char_count": len(cleaned),
             },
         )
         return speech

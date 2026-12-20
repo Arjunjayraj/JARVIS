@@ -74,10 +74,16 @@ class Settings(BaseSettings):
         ),
     )
     vad_silence_sec: float = Field(
-        default=1.2,
+        default=0.75,
         ge=0.3,
         le=5.0,
         validation_alias=AliasChoices("JARVIS_VAD_SILENCE_SEC", "vad_silence_sec"),
+    )
+    wake_command_wait_sec: float = Field(
+        default=1.5,
+        ge=0.4,
+        le=10.0,
+        validation_alias=AliasChoices("JARVIS_WAKE_COMMAND_WAIT_SEC", "wake_command_wait_sec"),
     )
     vad_min_rms: float = Field(
         default=0.0035,
@@ -112,7 +118,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("JARVIS_FOLLOWUP_WINDOW_SEC", "followup_window_sec"),
     )
     idle_unload_sec: int = Field(
-        default=60,
+        default=180,
         ge=0,
         le=3600,
         validation_alias=AliasChoices("JARVIS_IDLE_UNLOAD_SEC", "idle_unload_sec"),
@@ -342,6 +348,7 @@ class Settings(BaseSettings):
             "wake_word_engine": self.wake_word_engine,
             "wake_word_threshold": self.wake_word_threshold,
             "vad_silence_sec": self.vad_silence_sec,
+            "wake_command_wait_sec": self.wake_command_wait_sec,
             "vad_min_rms": self.vad_min_rms,
             "wake_chime_enabled": self.wake_chime_enabled,
             "idle_unload_sec": self.idle_unload_sec,

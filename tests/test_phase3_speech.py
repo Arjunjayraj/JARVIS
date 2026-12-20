@@ -138,6 +138,7 @@ def test_voice_assistant_loop_end_to_end_and_wake_only_prompt() -> None:
         _env_file=None,
         JARVIS_WAKE_WORD="light up",
         JARVIS_LISTEN_TIMEOUT_SEC=5,
+        JARVIS_WAKE_COMMAND_WAIT_SEC=5.0,
         JARVIS_VAD_SILENCE_SEC=0.5,
         JARVIS_PRE_ROLL_SEC=0.5,
         JARVIS_FOLLOWUP_WINDOW_SEC=0,
@@ -175,6 +176,7 @@ def test_voice_assistant_loop_end_to_end_and_wake_only_prompt() -> None:
         _env_file=None,
         JARVIS_WAKE_WORD="light up",
         JARVIS_LISTEN_TIMEOUT_SEC=4,
+        JARVIS_WAKE_COMMAND_WAIT_SEC=4.0,
         JARVIS_VAD_SILENCE_SEC=0.5,
         JARVIS_PRE_ROLL_SEC=0.5,
         JARVIS_FOLLOWUP_WINDOW_SEC=0,
@@ -226,3 +228,31 @@ def test_cli_phase3_flags_and_transcribe() -> None:
     )
     assert tr_proc.returncode == 0, tr_proc.stderr
     assert "light up" in tr_proc.stdout.lower()
+
+
+def test_tts_split_sentences_and_pipelined_speak() -> None:
+    from voice.tts import split_sentences
+
+    assert split_sentences("Hi. How are you? I am ready to help you right now!") == [
+        "Hi. How are you? I am ready to help you right now!"
+    ]
+    parts = split_sentences(
+        "The sky looks blue today because of Rayleigh scattering. "
+        "Shorter blue wavelengths scatter much more than longer red ones."
+    )
+    assert len(parts) == 2
+
+    tts = PiperSherpaTTS(cpu_threads=2)
+    gate = AudioInputGate(cooldown_sec=0.1)
+    played_during_block: list[bool] = []
+
+    def _fake_play(samples: np.ndarray, samplerate: int, blocking: bool = True) -> None:
+        played_during_block.append(gate.is_blocked())
+
+    with patch("sounddevice.play", side_effect=_fake_play):
+        res = tts.speak(" ".join(parts), gate=gate)
+
+    assert len(played_during_block) == 2
+    assert all(played_during_block)
+    assert res.duration_sec > 0.5
+

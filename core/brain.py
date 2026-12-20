@@ -237,11 +237,14 @@ class GeminiProvider(BaseLLMProvider):
             )
             for msg in messages
         ]
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.6,
-            max_output_tokens=max_output_tokens,
-        )
+        config_kwargs: dict[str, object] = {
+            "system_instruction": system_prompt,
+            "temperature": 0.6,
+            "max_output_tokens": max_output_tokens,
+        }
+        if "2.5" in self._model:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        config = types.GenerateContentConfig(**config_kwargs)
         client = self._get_client()
         response = client.models.generate_content(
             model=self._model,
@@ -555,8 +558,10 @@ class JarvisBrain:
         user_text: str,
         *,
         for_voice: bool = False,
-        max_output_tokens: int = 300,
+        max_output_tokens: int | None = None,
     ) -> BrainResponse:
+        if max_output_tokens is None:
+            max_output_tokens = 220 if for_voice else 400
         cleaned = user_text.strip()
         if not cleaned:
             return BrainResponse(

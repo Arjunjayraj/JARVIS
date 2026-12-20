@@ -24,7 +24,7 @@ from voice.listener import (
     RollingAudioBuffer,
 )
 from voice.stt import BaseSpeechToText, strip_wake_word_prefix
-from voice.tts import BaseTextToSpeech, ChimeKind, generate_chime, play_audio
+from voice.tts import BaseTextToSpeech, ChimeKind, PiperSherpaTTS, SynthesizedSpeech, generate_chime, play_audio
 from voice.wake_word import (
     BaseWakeWordDetector,
     WakeWordDetection,
@@ -171,6 +171,9 @@ class VoiceAssistantLoop:
         self._owns_stt = stt is None
         self._owns_tts = tts is None
         self._last_active_mono: float | None = None
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_thread: threading.Thread | None = None
+        self._wake_prompt_cache: SynthesizedSpeech | None = None
         self.listener = (
             listener
             if listener is not None
@@ -198,16 +201,55 @@ class VoiceAssistantLoop:
         return self._stt is not None or self._tts is not None
 
     def _get_stt(self) -> BaseSpeechToText:
-        if self._stt is None:
-            assert self._stt_factory is not None
-            self._stt = self._stt_factory()
-        return self._stt
+        with self._prewarm_lock:
+            if self._stt is None:
+                assert self._stt_factory is not None
+                self._stt = self._stt_factory()
+            return self._stt
 
     def _get_tts(self) -> BaseTextToSpeech:
-        if self._tts is None:
-            assert self._tts_factory is not None
-            self._tts = self._tts_factory()
-        return self._tts
+        with self._prewarm_lock:
+            if self._tts is None:
+                assert self._tts_factory is not None
+                self._tts = self._tts_factory()
+            return self._tts
+
+    def _start_prewarm(self) -> None:
+        if self._stt is not None and self._tts is not None:
+            return
+        if self._prewarm_thread is not None and self._prewarm_thread.is_alive():
+            return
+
+        def _warm() -> None:
+            try:
+                self._get_tts()
+            except Exception as exc:
+                logger.debug("TTS prewarm failed: %s", exc)
+            try:
+                self._get_stt()
+            except Exception as exc:
+                logger.debug("STT prewarm failed: %s", exc)
+
+        self._prewarm_thread = threading.Thread(
+            target=_warm, name="jarvis-speech-prewarm", daemon=True
+        )
+        self._prewarm_thread.start()
+
+    def _speak_wake_prompt(self) -> None:
+        tts = self._get_tts()
+        # Use cached PCM for instant 0ms "Yes?" prompt on real unpatched PiperSherpaTTS.
+        is_unpatched_piper = (
+            isinstance(tts, PiperSherpaTTS)
+            and "speak" not in getattr(tts, "__dict__", {})
+        )
+        if is_unpatched_piper:
+            if self._wake_prompt_cache is None:
+                self._wake_prompt_cache = tts.synthesize(WAKE_ONLY_PROMPT)
+            cached = self._wake_prompt_cache
+            if cached.samples.size > 0:
+                play_audio(cached.samples, cached.sample_rate, gate=self.gate)
+                return
+        tts.speak(WAKE_ONLY_PROMPT, gate=self.gate)
 
     @property
     def stt(self) -> BaseSpeechToText:
@@ -226,12 +268,13 @@ class VoiceAssistantLoop:
     def unload_speech_models(self) -> bool:
         """Unload lazily created STT/TTS models to free RAM during standby."""
         unloaded = False
-        if self._owns_stt and self._stt is not None:
-            self._stt = None
-            unloaded = True
-        if self._owns_tts and self._tts is not None:
-            self._tts = None
-            unloaded = True
+        with self._prewarm_lock:
+            if self._owns_stt and self._stt is not None:
+                self._stt = None
+                unloaded = True
+            if self._owns_tts and self._tts is not None:
+                self._tts = None
+                unloaded = True
         if unloaded:
             gc.collect()
             logger.info("Unloaded STT/TTS models for low-power standby.")
@@ -346,10 +389,17 @@ class VoiceAssistantLoop:
             if self.settings.wake_chime_enabled:
                 self._play_chime_fast("wake")
 
+            # Pre-warm STT/TTS in the background while the user speaks or pauses.
+            self._start_prewarm()
+
             pre_roll_audio = self.pre_roll.snapshot()
+            initial_timeout = min(
+                float(self.settings.listen_timeout_sec),
+                float(self.settings.wake_command_wait_sec),
+            )
             captured = self.listener.capture_utterance_from_frames(
                 frame_iter,
-                timeout_sec=float(self.settings.listen_timeout_sec),
+                timeout_sec=initial_timeout,
                 silence_duration_sec=float(self.settings.vad_silence_sec),
                 stop_event=stop_event,
                 pre_roll=pre_roll_audio,
@@ -357,16 +407,18 @@ class VoiceAssistantLoop:
             self.pre_roll.clear()
             self.detector.reset()
 
-            turn, ended = self._process_command(
-                captured,
-                wake_keyword=detection.keyword,
-                is_followup=False,
-                on_turn=on_turn,
-            )
+            turn, ended = (None, False)
+            if captured.speech_detected:
+                turn, ended = self._process_command(
+                    captured,
+                    wake_keyword=detection.keyword,
+                    is_followup=False,
+                    on_turn=on_turn,
+                )
 
             # Siri/Alexa wake-only prompt: user paused right after "Hey Jarvis"
             if turn is None and (stop_event is None or not stop_event.is_set()):
-                self._get_tts().speak(WAKE_ONLY_PROMPT, gate=self.gate)
+                self._speak_wake_prompt()
                 followup_cap = self.listener.capture_utterance_from_frames(
                     frame_iter,
                     timeout_sec=float(self.settings.listen_timeout_sec),
