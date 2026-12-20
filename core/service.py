@@ -7,9 +7,11 @@ import logging
 import os
 import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -25,7 +27,66 @@ logger = logging.getLogger("jarvis.core.service")
 
 SERVICE_LABEL = "com.jarvis.assistant"
 DEFAULT_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
+DEFAULT_APP_BUNDLE_PATH = Path.home() / "Applications" / "JARVIS.app"
+DEFAULT_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "JARVIS"
+DEFAULT_LOGS_DIR = Path.home() / "Library" / "Logs" / "JARVIS"
 _PID_RE = re.compile(r"\bpid\s*=\s*(\d+)")
+_LAST_EXIT_RE = re.compile(r"last exit code\s*=\s*(.+)")
+
+_LAUNCHER_C_SOURCE = r"""
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_child_pid = -1;
+
+static void forward_signal(int sig) {
+    pid_t pid = (pid_t)g_child_pid;
+    if (pid > 0) {
+        kill(pid, sig);
+    }
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <executable> [args...]\n", argv[0]);
+        return 64;
+    }
+
+    struct sigaction sa;
+    sa.sa_handler = forward_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (pid == 0) {
+        execv(argv[1], &argv[1]);
+        perror("execv");
+        _exit(127);
+    }
+
+    g_child_pid = pid;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        continue;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+"""
 
 
 @dataclass(frozen=True)
@@ -51,6 +112,8 @@ class ServiceStatus:
     plist_path: Path
     stdout_log: Path
     stderr_log: Path
+    last_exit_code: str | None = None
+    app_bundle_path: Path | None = None
 
 
 def _ensure_private_log_file(path: Path) -> None:
@@ -62,11 +125,88 @@ def _ensure_private_log_file(path: Path) -> None:
     os.chmod(path, 0o600)
 
 
+def build_app_bundle(bundle_path: Path = DEFAULT_APP_BUNDLE_PATH) -> Path:
+    """Create a tiny ad-hoc-signed LSUIElement .app wrapper for clean macOS TCC permissions."""
+    bundle = Path(bundle_path).expanduser()
+    contents_dir = bundle / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    macos_dir.mkdir(parents=True, exist_ok=True)
+
+    info_plist = {
+        "CFBundleIdentifier": SERVICE_LABEL,
+        "CFBundleName": "JARVIS",
+        "CFBundleDisplayName": "JARVIS",
+        "CFBundleExecutable": "JARVIS",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1.0",
+        "LSUIElement": True,
+        "NSMicrophoneUsageDescription": (
+            "JARVIS listens locally for your wake word and spoken commands."
+        ),
+        "NSDesktopFolderUsageDescription": (
+            "JARVIS loads its local project workspace from your Desktop folder."
+        ),
+    }
+    (contents_dir / "Info.plist").write_bytes(
+        plistlib.dumps(info_plist, fmt=plistlib.FMT_XML)
+    )
+
+    launcher = macos_dir / "JARVIS"
+    compiled = False
+    clang_path = Path("/usr/bin/clang")
+    if clang_path.is_file():
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".c", encoding="utf-8", delete=False
+        ) as src_file:
+            src_file.write(_LAUNCHER_C_SOURCE)
+            src_path = Path(src_file.name)
+        try:
+            proc = subprocess.run(
+                [str(clang_path), "-O2", str(src_path), "-o", str(launcher)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and launcher.is_file():
+                compiled = True
+            else:
+                logger.warning("clang launcher build failed: %s", proc.stderr.strip())
+        except (PermissionError, FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            logger.warning("clang launcher build skipped: %s", exc)
+        finally:
+            src_path.unlink(missing_ok=True)
+
+    if not compiled:
+        launcher.write_text("#!/bin/sh\nexec \"$@\"\n", encoding="utf-8")
+
+    os.chmod(launcher, 0o755)
+
+    codesign_path = Path("/usr/bin/codesign")
+    if codesign_path.is_file():
+        try:
+            subprocess.run(
+                [str(codesign_path), "--force", "--deep", "--sign", "-", str(bundle)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (PermissionError, FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+
+    return launcher
+
+
 def build_launchagent_plist(
     settings: Settings,
     *,
     python_executable: Path | None = None,
     project_root: Path = PROJECT_ROOT,
+    working_dir: Path | None = None,
+    logs_dir: Path | None = None,
+    launcher_executable: Path | None = None,
     engine: str | None = None,
     wake_word: str | None = None,
     tts_engine: str | None = None,
@@ -75,6 +215,8 @@ def build_launchagent_plist(
     """Build a secret-free macOS LaunchAgent plist dictionary."""
     py_exe = Path(python_executable) if python_executable is not None else Path(sys.executable)
     args = [str(py_exe), str(project_root / "main.py"), "--daemon"]
+    if launcher_executable is not None:
+        args = [str(launcher_executable), *args]
     if engine:
         args.extend(["--engine", engine])
     if wake_word:
@@ -85,12 +227,13 @@ def build_launchagent_plist(
         args.append("--offline")
 
     threads = str(settings.cpu_threads)
-    logs_dir = project_root / "logs"
+    target_workdir = Path(working_dir) if working_dir is not None else project_root
+    target_logs_dir = Path(logs_dir) if logs_dir is not None else project_root / "logs"
     # Never place API keys or secrets inside the plist; daemon loads .env at runtime.
     return {
         "Label": SERVICE_LABEL,
         "ProgramArguments": args,
-        "WorkingDirectory": str(project_root),
+        "WorkingDirectory": str(target_workdir),
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 10,
@@ -101,9 +244,10 @@ def build_launchagent_plist(
             "MKL_NUM_THREADS": threads,
             "NUMEXPR_NUM_THREADS": threads,
             "PYTHONUNBUFFERED": "1",
+            "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
-        "StandardOutPath": str(logs_dir / "service.out.log"),
-        "StandardErrorPath": str(logs_dir / "service.err.log"),
+        "StandardOutPath": str(target_logs_dir / "service.out.log"),
+        "StandardErrorPath": str(target_logs_dir / "service.err.log"),
     }
 
 
@@ -117,6 +261,9 @@ class LaunchAgentManager:
         plist_path: Path = DEFAULT_PLIST_PATH,
         project_root: Path = PROJECT_ROOT,
         python_executable: Path | None = None,
+        app_bundle_path: Path | None = None,
+        support_dir: Path | None = None,
+        logs_dir: Path | None = None,
     ) -> None:
         self.settings = settings
         self.plist_path = Path(plist_path).expanduser()
@@ -124,8 +271,26 @@ class LaunchAgentManager:
         self.python_executable = (
             Path(python_executable) if python_executable is not None else Path(sys.executable)
         )
-        self.stdout_log = self.project_root / "logs" / "service.out.log"
-        self.stderr_log = self.project_root / "logs" / "service.err.log"
+        is_default_install = self.plist_path.resolve(strict=False) == DEFAULT_PLIST_PATH.resolve(
+            strict=False
+        )
+        if is_default_install:
+            self.support_dir = Path(support_dir).expanduser() if support_dir is not None else DEFAULT_SUPPORT_DIR
+            self.logs_dir = Path(logs_dir).expanduser() if logs_dir is not None else DEFAULT_LOGS_DIR
+            self.app_bundle_path: Path | None = (
+                Path(app_bundle_path).expanduser()
+                if app_bundle_path is not None
+                else DEFAULT_APP_BUNDLE_PATH
+            )
+        else:
+            self.support_dir = Path(support_dir).expanduser() if support_dir is not None else self.project_root
+            self.logs_dir = Path(logs_dir).expanduser() if logs_dir is not None else self.project_root / "logs"
+            self.app_bundle_path = (
+                Path(app_bundle_path).expanduser() if app_bundle_path is not None else None
+            )
+
+        self.stdout_log = self.logs_dir / "service.out.log"
+        self.stderr_log = self.logs_dir / "service.err.log"
         self.pid_file = self.project_root / "data" / "jarvis.pid"
 
     @staticmethod
@@ -159,13 +324,22 @@ class LaunchAgentManager:
         offline: bool = False,
         load: bool = True,
     ) -> ServiceActionResult:
+        self.support_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.support_dir, 0o700)
         _ensure_private_log_file(self.stdout_log)
         _ensure_private_log_file(self.stderr_log)
+
+        launcher_exe: Path | None = None
+        if self.app_bundle_path is not None:
+            launcher_exe = build_app_bundle(self.app_bundle_path)
 
         payload = build_launchagent_plist(
             self.settings,
             python_executable=self.python_executable,
             project_root=self.project_root,
+            working_dir=self.support_dir,
+            logs_dir=self.logs_dir,
+            launcher_executable=launcher_exe,
             engine=engine,
             wake_word=wake_word,
             tts_engine=tts_engine,
@@ -273,6 +447,8 @@ class LaunchAgentManager:
         if self.plist_path.exists():
             self.plist_path.unlink()
             removed = True
+        if self.app_bundle_path is not None and self.app_bundle_path.exists():
+            shutil.rmtree(self.app_bundle_path, ignore_errors=True)
         audit_event(
             action="service_uninstalled",
             actor="service",
@@ -299,12 +475,17 @@ class LaunchAgentManager:
 
         loaded = False
         pid: int | None = None
+        last_exit_code: str | None = None
         proc = self._run_launchctl(["print", f"{self._gui_domain()}/{SERVICE_LABEL}"])
         if proc.returncode == 0:
             loaded = True
-            match = _PID_RE.search(proc.stdout or "")
+            out = proc.stdout or ""
+            match = _PID_RE.search(out)
             if match:
                 pid = int(match.group(1))
+            exit_match = _LAST_EXIT_RE.search(out)
+            if exit_match:
+                last_exit_code = exit_match.group(1).strip()
 
         if pid is None and self.pid_file.is_file():
             try:
@@ -338,6 +519,8 @@ class LaunchAgentManager:
             plist_path=self.plist_path,
             stdout_log=self.stdout_log,
             stderr_log=self.stderr_log,
+            last_exit_code=last_exit_code,
+            app_bundle_path=self.app_bundle_path,
         )
 
 

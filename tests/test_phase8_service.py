@@ -272,3 +272,35 @@ def test_voice_sleep_exit_phrases() -> None:
     for phrase in ("go to sleep", "turn off", "standby", "stop listening", "sleep"):
         assert responder.is_exit_phrase(phrase) is True, f"Expected exit phrase: {phrase}"
 
+
+def test_build_app_bundle_and_non_desktop_plist(tmp_path: Path) -> None:
+    from core.service import build_app_bundle
+
+    bundle = tmp_path / "JARVIS.app"
+    launcher = build_app_bundle(bundle)
+    assert launcher.is_file()
+    assert os.access(launcher, os.X_OK)
+
+    info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+    assert info["CFBundleIdentifier"] == SERVICE_LABEL
+    assert info["LSUIElement"] is True
+    assert "NSMicrophoneUsageDescription" in info
+    assert "NSDesktopFolderUsageDescription" in info
+
+    cfg = Settings(_env_file=None)
+    support_dir = tmp_path / "support"
+    logs_dir = tmp_path / "logs"
+    plist_dict = build_launchagent_plist(
+        cfg,
+        python_executable=Path("/opt/venv/bin/python"),
+        project_root=Path("/tmp/JARVIS"),
+        working_dir=support_dir,
+        logs_dir=logs_dir,
+        launcher_executable=launcher,
+    )
+    assert plist_dict["ProgramArguments"][0] == str(launcher)  # type: ignore[index]
+    assert plist_dict["WorkingDirectory"] == str(support_dir)
+    assert plist_dict["StandardOutPath"] == str(logs_dir / "service.out.log")
+    assert plist_dict["StandardErrorPath"] == str(logs_dir / "service.err.log")
+
+

@@ -455,6 +455,10 @@ def run_service_status(settings: Settings | None = None) -> int:
     print(f"Running     : {st.running}")
     print(f"PID         : {st.pid if st.pid is not None else 'none'}")
     print(f"Memory RSS  : {f'{st.rss_mb:.2f} MB' if st.rss_mb is not None else 'n/a'}")
+    if st.last_exit_code is not None:
+        print(f"Last Exit   : {st.last_exit_code}")
+    if st.app_bundle_path is not None:
+        print(f"App Bundle  : {st.app_bundle_path}")
     print(f"Plist Path  : {st.plist_path}")
     print(f"Stdout Log  : {st.stdout_log}")
     print(f"Stderr Log  : {st.stderr_log}")
