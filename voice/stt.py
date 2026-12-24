@@ -20,6 +20,50 @@ logger = logging.getLogger("jarvis.voice.stt")
 
 MIN_TRANSCRIBE_RMS = 1e-4
 
+_WHISPER_HALLUCINATIONS = frozenset(
+    {
+        "blank audio",
+        "blank_audio",
+        "blank aud",
+        "silence",
+        "inaudible",
+        "applause",
+        "laughter",
+        "music",
+        "coughing",
+        "sigh",
+        "buzzing",
+        "mumbling",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "subscribe",
+        "subtitles by",
+        "amara org",
+    }
+)
+
+
+def clean_whisper_transcript(text: str) -> str:
+    """Strip Whisper non-speech tags and reject silence/hallucination-only output."""
+    if not text:
+        return ""
+    # Strip complete AND truncated bracketed/parenthesized/asterisk non-speech annotations.
+    cleaned = re.sub(r"\[[^\]]*(?:\]|$)", " ", text)
+    cleaned = re.sub(r"\([^)]*(?:\)|$)", " ", cleaned)
+    cleaned = re.sub(r"\*[^*]*(?:\*|$)", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n.,:;!?-–—\"'")
+    if not cleaned:
+        return ""
+
+    norm = re.sub(r"[^a-z0-9_ ]+", " ", cleaned.lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm or len(re.sub(r"[^a-z0-9]", "", norm)) < 2:
+        return ""
+    if norm in _WHISPER_HALLUCINATIONS:
+        return ""
+    return cleaned
+
 
 @dataclass(frozen=True)
 class TranscriptionResult:
@@ -90,23 +134,42 @@ class BaseSpeechToText(ABC):
 
 
 class SherpaWhisperSTT(BaseSpeechToText):
-    """Local offline Whisper STT running on sherpa-onnx (int8 ONNX, CPU)."""
+    """Local offline Whisper STT running on sherpa-onnx (ONNX, CPU)."""
 
     def __init__(
         self,
         *,
         model_files: WhisperModelFiles | None = None,
         models_dir: Path | None = None,
+        model_name: str = "tiny.en",
         language: str = "en",
         cpu_threads: int = 2,
+        prefer_int8: bool = True,
     ) -> None:
         import sherpa_onnx
 
         self.language = language
         self.cpu_threads = max(1, int(cpu_threads))
-        self.model_files = (
-            model_files if model_files is not None else resolve_whisper_model_files(models_dir)
-        )
+        self.model_name = model_name
+        if model_files is not None:
+            self.model_files = model_files
+        else:
+            try:
+                self.model_files = resolve_whisper_model_files(
+                    models_dir, model_name=model_name, prefer_int8=prefer_int8
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                if model_name.strip().lower() == "tiny.en":
+                    raise
+                logger.warning(
+                    "Whisper model %r unavailable (%s); falling back to 'tiny.en'.",
+                    model_name,
+                    exc,
+                )
+                self.model_name = "tiny.en"
+                self.model_files = resolve_whisper_model_files(
+                    models_dir, model_name="tiny.en", prefer_int8=prefer_int8
+                )
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
             encoder=str(self.model_files.encoder),
             decoder=str(self.model_files.decoder),
@@ -157,8 +220,11 @@ class SherpaWhisperSTT(BaseSpeechToText):
         stream = self._recognizer.create_stream()
         stream.accept_waveform(SAMPLE_RATE, audio_16k)
         self._recognizer.decode_stream(stream)
-        text = str(stream.result.text).strip()
+        raw_text = str(stream.result.text).strip()
+        text = clean_whisper_transcript(raw_text)
         inference_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        if raw_text and not text:
+            logger.info("STT filtered non-speech/hallucination artifact (raw_chars=%d)", len(raw_text))
 
         logger.info(
             "STT transcribed duration=%.2fs inference=%.1fms chars=%d",
@@ -203,6 +269,7 @@ def create_stt_engine(
             )
         return SherpaWhisperSTT(
             models_dir=models_dir,
+            model_name=settings.stt_model,
             language="en",
             cpu_threads=settings.cpu_threads,
         )

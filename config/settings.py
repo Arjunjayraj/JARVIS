@@ -157,6 +157,28 @@ class Settings(BaseSettings):
         le=2.0,
         validation_alias=AliasChoices("JARVIS_TTS_SPEED", "tts_speed"),
     )
+    voice_mode: Literal["live", "classic"] = Field(
+        default="live",
+        validation_alias=AliasChoices("JARVIS_VOICE_MODE", "voice_mode"),
+    )
+    live_model: str = Field(
+        default="gemini-3.8-live",
+        validation_alias=AliasChoices("JARVIS_LIVE_MODEL", "live_model"),
+    )
+    live_voice: str = Field(
+        default="Charon",
+        validation_alias=AliasChoices("JARVIS_LIVE_VOICE", "live_voice"),
+    )
+    live_language_mode: str = Field(
+        default="auto",
+        validation_alias=AliasChoices("JARVIS_LIVE_LANGUAGE_MODE", "live_language_mode"),
+    )
+    live_idle_timeout_sec: int = Field(
+        default=15,
+        ge=5,
+        le=120,
+        validation_alias=AliasChoices("JARVIS_LIVE_IDLE_TIMEOUT_SEC", "live_idle_timeout_sec"),
+    )
 
     # AI Brain
     ai_provider: Literal["gemini", "openai", "anthropic", "ollama"] = Field(
@@ -204,6 +226,10 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices(
             "JARVIS_ALLOW_CLOUD_SENSITIVE_DATA", "allow_cloud_sensitive_data"
         ),
+    )
+    web_search_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("JARVIS_WEB_SEARCH_ENABLED", "web_search_enabled"),
     )
 
     # Memory
@@ -362,6 +388,11 @@ class Settings(BaseSettings):
             "stt_cloud_fallback": self.stt_cloud_fallback,
             "tts_engine": self.tts_engine,
             "tts_voice": self.tts_voice,
+            "voice_mode": self.voice_mode,
+            "live_model": self.live_model,
+            "live_voice": self.live_voice,
+            "live_language_mode": self.live_language_mode,
+            "live_idle_timeout_sec": self.live_idle_timeout_sec,
             "ai_provider": self.ai_provider,
             "ai_max_history_turns": self.ai_max_history_turns,
             "gemini_model": self.gemini_model,

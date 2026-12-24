@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -62,6 +63,8 @@ def ensure_hud_bundle(
                 "Cocoa",
                 "-framework",
                 "WebKit",
+                "-framework",
+                "AVFoundation",
             ],
             check=False,
             capture_output=True,
@@ -98,6 +101,9 @@ class HUDController:
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
         self._mode: str = "hidden"
+        self._audio_lock = threading.Lock()
+        self._audio_done_events: dict[str, threading.Event] = {}
+        self._audio_failed: bool = False
 
     @property
     def mode(self) -> str:
@@ -117,6 +123,23 @@ class HUDController:
                 except json.JSONDecodeError:
                     continue
                 action = data.get("action")
+                if action == "audio_done":
+                    turn_id = str(data.get("id") or "")
+                    with self._audio_lock:
+                        ev = self._audio_done_events.pop(turn_id, None)
+                    if ev is not None:
+                        ev.set()
+                    continue
+                if action == "audio_error":
+                    err_msg = str(data.get("error") or "AVAudioEngine error")
+                    logger.warning("HUD AVAudioEngine error: %s", err_msg)
+                    with self._audio_lock:
+                        self._audio_failed = True
+                        pending = list(self._audio_done_events.values())
+                        self._audio_done_events.clear()
+                    for ev in pending:
+                        ev.set()
+                    continue
                 with self._lock:
                     if action == "minimize":
                         self._mode = "orb"
@@ -160,6 +183,8 @@ class HUDController:
                 logger.warning("Could not start HUD helper: %s", exc)
                 return False
 
+            with self._audio_lock:
+                self._audio_failed = False
             self._proc = proc
             self._reader_thread = threading.Thread(
                 target=self._read_stdout,
@@ -233,7 +258,51 @@ class HUDController:
             self._mode = "hidden"
         self._send({"cmd": "hide"})
 
+    def stream_audio_chunk(self, pcm16_24k_bytes: bytes) -> bool:
+        """Stream a 24 kHz mono int16 PCM chunk into JarvisHUD's AVAudioEngine."""
+        if not self.enabled or not pcm16_24k_bytes:
+            return False
+        with self._audio_lock:
+            if self._audio_failed:
+                return False
+        b64 = base64.b64encode(pcm16_24k_bytes).decode("ascii")
+        return self._send({"cmd": "audio_chunk", "pcm_b64": b64})
+
+    def finish_audio_turn(self, turn_id: str, *, timeout_sec: float = 30.0) -> bool:
+        """Wait until JarvisHUD finishes playing all scheduled buffers for turn_id."""
+        if not self.enabled:
+            return False
+        ev = threading.Event()
+        with self._audio_lock:
+            if self._audio_failed:
+                return False
+            self._audio_done_events[turn_id] = ev
+        if not self._send({"cmd": "audio_end", "id": turn_id}):
+            with self._audio_lock:
+                self._audio_done_events.pop(turn_id, None)
+            return False
+        completed = ev.wait(timeout=max(0.5, float(timeout_sec)))
+        with self._audio_lock:
+            self._audio_done_events.pop(turn_id, None)
+            failed = self._audio_failed
+        return bool(completed and not failed)
+
+    def stop_audio(self) -> None:
+        """Immediately halt active AVAudioEngine playback and wake waiting callers."""
+        if self.enabled:
+            self._send({"cmd": "audio_stop"})
+        with self._audio_lock:
+            pending = list(self._audio_done_events.values())
+            self._audio_done_events.clear()
+        for ev in pending:
+            ev.set()
+
     def close(self) -> None:
+        with self._audio_lock:
+            pending = list(self._audio_done_events.values())
+            self._audio_done_events.clear()
+        for ev in pending:
+            ev.set()
         with self._lock:
             proc = self._proc
             self._proc = None

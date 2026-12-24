@@ -18,7 +18,9 @@ logger = logging.getLogger("jarvis.automation.macos")
 _APP_ALIASES: dict[str, str] = {
     "vs code": "Visual Studio Code",
     "vscode": "Visual Studio Code",
+    "visual studio": "Visual Studio Code",
     "code": "Visual Studio Code",
+    "mozilla firefox": "Firefox",
     "browser": "Safari",
     "calc": "Calculator",
 }
@@ -199,7 +201,7 @@ class MacOSController:
             details={"app": canonical},
         )
 
-    def open_url(self, url: str) -> ActionResult:
+    def open_url(self, url: str, *, app_name: str | None = None) -> ActionResult:
         cleaned = url.strip().rstrip(".,;!?")
         if not cleaned:
             return ActionResult(ok=False, action="open_url", message="Please provide a URL.")
@@ -215,17 +217,55 @@ class MacOSController:
                 details={"url": cleaned},
             )
 
+        canonical_browser: str | None = None
+        if app_name is not None and app_name.strip():
+            raw_browser = app_name.strip().rstrip(".!?")
+            alias_browser = _APP_ALIASES.get(raw_browser.lower(), raw_browser)
+            canonical_browser = self._approved_apps.get(alias_browser.lower())
+            if canonical_browser is None:
+                self._audit(
+                    "open_url",
+                    "blocked",
+                    {"host": parsed.netloc, "requested_app": raw_browser},
+                )
+                return ActionResult(
+                    ok=False,
+                    action="open_url",
+                    message=(
+                        f"I blocked opening {parsed.netloc} in {raw_browser} because "
+                        "it is not on your approved apps list."
+                    ),
+                    blocked=True,
+                    details={"url": cleaned, "requested_app": raw_browser},
+                )
+
         if self.dry_run:
+            details: dict[str, object] = {"url": cleaned}
+            if canonical_browser is not None:
+                details["app"] = canonical_browser
+                self._audit("open_url", "ok", {"host": parsed.netloc, "app": canonical_browser})
+                return ActionResult(
+                    ok=True,
+                    action="open_url",
+                    message=f"[dry-run] Would open {cleaned} in {canonical_browser}.",
+                    dry_run=True,
+                    details=details,
+                )
             self._audit("open_url", "ok", {"host": parsed.netloc})
             return ActionResult(
                 ok=True,
                 action="open_url",
                 message=f"[dry-run] Would open {cleaned}.",
                 dry_run=True,
-                details={"url": cleaned},
+                details=details,
             )
 
-        proc = self._run_cmd(["/usr/bin/open", cleaned])
+        cmd = (
+            ["/usr/bin/open", "-a", canonical_browser, cleaned]
+            if canonical_browser is not None
+            else ["/usr/bin/open", cleaned]
+        )
+        proc = self._run_cmd(cmd)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             self._audit("open_url", "error", {"host": parsed.netloc, "error": err})
@@ -236,12 +276,22 @@ class MacOSController:
                 details={"url": cleaned, "error": err},
             )
 
+        ok_details: dict[str, object] = {"url": cleaned}
+        if canonical_browser is not None:
+            ok_details["app"] = canonical_browser
+            self._audit("open_url", "ok", {"host": parsed.netloc, "app": canonical_browser})
+            return ActionResult(
+                ok=True,
+                action="open_url",
+                message=f"Opening {parsed.netloc} in {canonical_browser}.",
+                details=ok_details,
+            )
         self._audit("open_url", "ok", {"host": parsed.netloc})
         return ActionResult(
             ok=True,
             action="open_url",
             message=f"Opening {parsed.netloc}.",
-            details={"url": cleaned},
+            details=ok_details,
         )
 
     # ------------------------------------------------------------------

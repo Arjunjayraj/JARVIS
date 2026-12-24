@@ -609,6 +609,7 @@ def run_daemon(
     engine: str | None = None,
     wake_word: str | None = None,
     tts_engine: str | None = None,
+    voice_mode: str | None = None,
     provider: str | None = None,
     offline: bool = False,
     dry_run: bool = False,
@@ -651,11 +652,12 @@ def run_daemon(
             return 0
 
         from automation.macos import MacOSController
-        from core.brain import JarvisBrain, create_llm_provider
+        from core.brain import JarvisBrain, _extract_real_key, create_llm_provider
         from memory.store import MemoryStore
         from ui.hud import DEFAULT_HUD_SUPPORT_DIR, HUDController
         from voice.assistant import VoiceAssistantLoop
         from voice.listener import MicrophoneError
+        from voice.live_session import GeminiLiveVoiceSession
         from voice.stt import create_stt_engine
         from voice.tts import create_tts_engine
         from voice.wake_word import create_wake_word_detector, normalize_wake_phrases
@@ -663,7 +665,11 @@ def run_daemon(
         target_wake = wake_word if wake_word is not None else settings.wake_word
         target_engine = engine if engine is not None else settings.wake_word_engine
         target_tts = tts_engine if tts_engine is not None else settings.tts_engine
+        target_voice_mode = (
+            voice_mode if voice_mode is not None else settings.voice_mode
+        ).strip().lower()
         llm = None if offline else create_llm_provider(settings, provider_override=provider)
+        gemini_key = None if offline else _extract_real_key(settings.gemini_api_key)
         auto = MacOSController(settings, dry_run=dry_run) if enable_automation else None
         hud = HUDController(
             enabled=settings.hud_enabled,
@@ -675,6 +681,9 @@ def run_daemon(
         with hud, MemoryStore(settings.resolve_path(settings.db_path)) as memory, create_wake_word_detector(
             settings, wake_word=target_wake, engine=target_engine
         ) as detector:
+            if settings.hud_enabled:
+                # Pre-warm hidden HUD + AVAudioEngine at boot so first wake is instant.
+                hud.start()
             brain = JarvisBrain(
                 settings,
                 provider=llm,
@@ -730,17 +739,35 @@ def run_daemon(
                 )
                 bridge_thread.start()
 
+            live_session = (
+                GeminiLiveVoiceSession(
+                    settings,
+                    api_key=gemini_key,
+                    memory=memory,
+                    automation=auto,
+                    hud=hud,
+                )
+                if target_voice_mode == "live" and gemini_key is not None
+                else None
+            )
             loop = VoiceAssistantLoop(
                 settings,
                 detector=detector,
                 stt_factory=lambda: create_stt_engine(settings),
                 tts_factory=lambda: create_tts_engine(settings, engine=target_tts),
                 responder=brain.respond_for_voice,
+                stream_responder=brain.respond_for_voice_stream,
+                live_session_handler=live_session.run_session if live_session is not None else None,
                 wake_phrases=wake_phrases,
+            )
+            mode_desc = (
+                f"live (model={settings.live_model}, voice={settings.live_voice}, lang={settings.live_language_mode})"
+                if live_session is not None
+                else f"classic (tts={target_tts})"
             )
             print(
                 f"[DAEMON] JARVIS standby ready (pid={os.getpid()}, wake={target_wake!r}, "
-                f"engine={target_engine}, tts={target_tts}, idle_unload={settings.idle_unload_sec}s).",
+                f"engine={target_engine}, voice_mode={mode_desc}, idle_unload={settings.idle_unload_sec}s).",
                 flush=True,
             )
             while not local_stop.is_set():

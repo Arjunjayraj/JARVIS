@@ -28,7 +28,7 @@ def _ok_proc(stdout: str = "") -> subprocess.CompletedProcess[str]:
 def test_app_allowlist_enforcement_and_aliases(tmp_path: Path) -> None:
     cfg = Settings(
         _env_file=None,
-        JARVIS_APPROVED_APPS="Visual Studio Code,Safari,Calculator",
+        JARVIS_APPROVED_APPS="Visual Studio Code,Safari,Firefox,Calculator",
     )
     log_file = tmp_path / "logs" / "audit.log"
     logger = configure_logging(cfg, log_file=log_file, enable_console=False)
@@ -40,10 +40,20 @@ def test_app_allowlist_enforcement_and_aliases(tmp_path: Path) -> None:
         assert "Visual Studio Code" in res_alias.message
         assert mock_run.call_args.args[0] == ["/usr/bin/open", "-a", "Visual Studio Code"]
 
+        res_vs = ctrl.open_app("Visual Studio")
+        assert res_vs.ok is True
+        assert "Visual Studio Code" in res_vs.message
+        assert mock_run.call_args.args[0] == ["/usr/bin/open", "-a", "Visual Studio Code"]
+
+        res_ff = ctrl.open_app("Mozilla Firefox")
+        assert res_ff.ok is True
+        assert "Firefox" in res_ff.message
+        assert mock_run.call_args.args[0] == ["/usr/bin/open", "-a", "Firefox"]
+
         res_blocked = ctrl.open_app("Terminal")
         assert res_blocked.ok is False
         assert res_blocked.blocked is True
-        assert mock_run.call_count == 1  # unapproved app never executed
+        assert mock_run.call_count == 3  # unapproved app never executed
 
     for handler in logger.handlers:
         handler.flush()
@@ -61,11 +71,20 @@ def test_url_policy_https_only() -> None:
         assert ok_res.ok is True
         assert mock_run.call_args.args[0] == ["/usr/bin/open", "https://example.com/docs"]
 
+        ff_res = ctrl.open_url("https://github.com", app_name="Firefox")
+        assert ff_res.ok is True
+        assert "Firefox" in ff_res.message
+        assert mock_run.call_args.args[0] == ["/usr/bin/open", "-a", "Firefox", "https://github.com"]
+
+        blocked_browser = ctrl.open_url("https://github.com", app_name="Terminal")
+        assert blocked_browser.ok is False
+        assert blocked_browser.blocked is True
+
         for bad_url in ("http://example.com", "file:///etc/passwd", "javascript:alert(1)"):
             bad_res = ctrl.open_url(bad_url)
             assert bad_res.ok is False
             assert bad_res.blocked is True
-        assert mock_run.call_count == 1
+        assert mock_run.call_count == 2
 
 
 def test_folder_sandbox_blocks_path_traversal_and_symlinks(tmp_path: Path) -> None:

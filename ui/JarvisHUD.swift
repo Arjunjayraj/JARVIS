@@ -1,5 +1,164 @@
+import AVFoundation
 import Cocoa
 import WebKit
+
+final class HUDAudioStreamer {
+    private let queue = DispatchQueue(label: "com.jarvis.hud.audio")
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let format = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 24000,
+        channels: 1,
+        interleaved: false
+    )!
+    private let onEvent: ([String: Any]) -> Void
+    private var attached = false
+    private var needsRestart = true
+    private var pendingBuffers = 0
+    private var queuedSamples = 0
+    private var startedPlayback = false
+    private var pendingEndId: String? = nil
+    private let prebufferSamples = 1440 // ~60 ms @ 24 kHz
+
+    init(onEvent: @escaping ([String: Any]) -> Void) {
+        self.onEvent = onEvent
+        NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.queue.async {
+                self.needsRestart = true
+            }
+        }
+    }
+
+    private func ensureRunning() -> Bool {
+        if !attached {
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            attached = true
+        }
+        if !engine.isRunning || needsRestart {
+            if engine.isRunning {
+                player.stop()
+                engine.stop()
+            }
+            do {
+                engine.prepare()
+                try engine.start()
+                needsRestart = false
+            } catch {
+                onEvent(["action": "audio_error", "error": error.localizedDescription])
+                return false
+            }
+        }
+        return true
+    }
+
+    private func maybeFinishPendingEnd() {
+        if pendingBuffers == 0 {
+            startedPlayback = false
+            queuedSamples = 0
+            if let endId = pendingEndId {
+                pendingEndId = nil
+                onEvent(["action": "audio_done", "id": endId])
+            }
+        }
+    }
+
+    func enqueue(pcmBase64: String) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard let rawData = Data(base64Encoded: pcmBase64) else {
+                return
+            }
+            let usableBytes = rawData.count - (rawData.count % 2)
+            guard usableBytes >= 2 else { return }
+            let frameCount = AVAudioFrameCount(usableBytes / 2)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: frameCount),
+                  let channelData = buffer.floatChannelData?[0] else {
+                return
+            }
+            buffer.frameLength = frameCount
+            rawData.withUnsafeBytes { rawPtr in
+                let src = rawPtr.bindMemory(to: UInt8.self)
+                let count = Int(frameCount)
+                for i in 0..<count {
+                    let lo = UInt16(src[i * 2])
+                    let hi = UInt16(src[i * 2 + 1]) << 8
+                    let sample = Int16(bitPattern: lo | hi)
+                    let val = Float(sample) / 32768.0
+                    channelData[i] = max(-0.95, min(0.95, val))
+                }
+            }
+
+            guard self.ensureRunning() else {
+                return
+            }
+
+            self.pendingBuffers += 1
+            self.queuedSamples += Int(frameCount)
+            self.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                guard let self = self else { return }
+                self.queue.async {
+                    if self.pendingBuffers > 0 {
+                        self.pendingBuffers -= 1
+                    }
+                    self.maybeFinishPendingEnd()
+                }
+            }
+
+            if !self.startedPlayback && self.queuedSamples >= self.prebufferSamples {
+                self.player.play()
+                self.startedPlayback = true
+            }
+        }
+    }
+
+    func finishTurn(id: String) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if self.pendingBuffers == 0 {
+                self.startedPlayback = false
+                self.queuedSamples = 0
+                self.pendingEndId = nil
+                self.onEvent(["action": "audio_done", "id": id])
+                return
+            }
+            self.pendingEndId = id
+            if !self.startedPlayback {
+                if self.ensureRunning() {
+                    self.player.play()
+                    self.startedPlayback = true
+                } else {
+                    self.pendingBuffers = 0
+                    self.queuedSamples = 0
+                    self.pendingEndId = nil
+                    self.onEvent(["action": "audio_done", "id": id])
+                }
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if self.attached {
+                self.player.stop()
+            }
+            self.pendingBuffers = 0
+            self.queuedSamples = 0
+            self.startedPlayback = false
+            if let endId = self.pendingEndId {
+                self.pendingEndId = nil
+                self.onEvent(["action": "audio_done", "id": endId])
+            }
+        }
+    }
+}
 
 final class HUDPanel: NSPanel {
     override var canBecomeKey: Bool { return false }
@@ -13,10 +172,14 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
     private var currentMode: String = "expanded"
     private let expandedSize = NSSize(width: 760, height: 485)
     private let orbSize = NSSize(width: 124, height: 124)
+    private var audioStreamer: HUDAudioStreamer!
 
     init(htmlPath: String) {
         self.htmlPath = htmlPath
         super.init()
+        self.audioStreamer = HUDAudioStreamer { [weak self] event in
+            self?.emitStdout(event)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -95,9 +258,13 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         }
         line.append("\n")
         if let outData = line.data(using: .utf8) {
+            stdoutLock.lock()
             FileHandle.standardOutput.write(outData)
+            stdoutLock.unlock()
         }
     }
+
+    private let stdoutLock = NSLock()
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
@@ -158,6 +325,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
             panel.orderOut(nil)
 
         case "quit":
+            audioStreamer.stop()
             NSApp.terminate(nil)
 
         default:
@@ -172,11 +340,27 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     continue
                 }
+                if let cmd = obj["cmd"] as? String {
+                    if cmd == "audio_chunk" {
+                        if let pcm = obj["pcm_b64"] as? String {
+                            self?.audioStreamer.enqueue(pcmBase64: pcm)
+                        }
+                        continue
+                    } else if cmd == "audio_end" {
+                        let id = (obj["id"] as? String) ?? ""
+                        self?.audioStreamer.finishTurn(id: id)
+                        continue
+                    } else if cmd == "audio_stop" {
+                        self?.audioStreamer.stop()
+                        continue
+                    }
+                }
                 DispatchQueue.main.async {
                     self?.handleCommand(obj)
                 }
             }
             DispatchQueue.main.async {
+                self?.audioStreamer.stop()
                 NSApp.terminate(nil)
             }
         }

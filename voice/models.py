@@ -31,10 +31,24 @@ MIN_SHERPA_ARCHIVE_BYTES = 1_000_000
 USER_AGENT = "JARVIS-Assistant/0.3"
 
 WHISPER_TINY_DIR_NAME = "sherpa-onnx-whisper-tiny.en"
-WHISPER_TINY_URL = (
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
-    f"{WHISPER_TINY_DIR_NAME}.tar.bz2"
-)
+WHISPER_MODELS: dict[str, tuple[str, str]] = {
+    "tiny.en": (
+        WHISPER_TINY_DIR_NAME,
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+        "sherpa-onnx-whisper-tiny.en.tar.bz2",
+    ),
+    "base.en": (
+        "sherpa-onnx-whisper-base.en",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+        "sherpa-onnx-whisper-base.en.tar.bz2",
+    ),
+    "base": (
+        "sherpa-onnx-whisper-base",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+        "sherpa-onnx-whisper-base.tar.bz2",
+    ),
+}
+WHISPER_TINY_URL = WHISPER_MODELS["tiny.en"][1]
 MIN_WHISPER_ARCHIVE_BYTES = 10_000_000
 
 PIPER_VOICE_DIR_NAME = "vits-piper-en_US-lessac-medium"
@@ -260,20 +274,42 @@ def ensure_openwakeword_models(
     return resolve_openwakeword_model_files(root)
 
 
-def _pick_onnx_contains(model_dir: Path, token: str) -> Path:
-    """Pick an ONNX file containing token, preferring int8-quantized variants."""
+def _pick_onnx_contains(model_dir: Path, token: str, *, prefer_int8: bool = True) -> Path:
+    """Pick an ONNX file containing token, preferring int8 or fp32 variants."""
     int8_matches = sorted(model_dir.glob(f"*{token}*.int8.onnx"))
-    if int8_matches:
-        return int8_matches[0]
-    all_matches = sorted(model_dir.glob(f"*{token}*.onnx"))
-    if all_matches:
-        return all_matches[0]
+    fp32_matches = sorted(
+        p for p in model_dir.glob(f"*{token}*.onnx") if not p.name.endswith(".int8.onnx")
+    )
+    if prefer_int8:
+        if int8_matches:
+            return int8_matches[0]
+        if fp32_matches:
+            return fp32_matches[0]
+    else:
+        if fp32_matches:
+            return fp32_matches[0]
+        if int8_matches:
+            return int8_matches[0]
     raise FileNotFoundError(f"No '*{token}*.onnx' file found in {model_dir}")
 
 
-def resolve_whisper_model_files(models_dir: Path | None = None) -> WhisperModelFiles:
+def _get_whisper_spec(model_name: str) -> tuple[str, str]:
+    key = model_name.strip().lower()
+    if key not in WHISPER_MODELS:
+        supported = ", ".join(sorted(WHISPER_MODELS))
+        raise ValueError(f"Unsupported Whisper model {model_name!r}. Supported: {supported}")
+    return WHISPER_MODELS[key]
+
+
+def resolve_whisper_model_files(
+    models_dir: Path | None = None,
+    *,
+    model_name: str = "tiny.en",
+    prefer_int8: bool = True,
+) -> WhisperModelFiles:
+    dir_name, _url = _get_whisper_spec(model_name)
     root = models_dir if models_dir is not None else PROJECT_ROOT / "models"
-    model_dir = root / WHISPER_TINY_DIR_NAME
+    model_dir = root / dir_name
     if not model_dir.is_dir():
         raise FileNotFoundError(f"sherpa-onnx Whisper model directory missing: {model_dir}")
 
@@ -283,8 +319,8 @@ def resolve_whisper_model_files(models_dir: Path | None = None) -> WhisperModelF
 
     return WhisperModelFiles(
         model_dir=model_dir,
-        encoder=_pick_onnx_contains(model_dir, "encoder"),
-        decoder=_pick_onnx_contains(model_dir, "decoder"),
+        encoder=_pick_onnx_contains(model_dir, "encoder", prefer_int8=prefer_int8),
+        decoder=_pick_onnx_contains(model_dir, "decoder", prefer_int8=prefer_int8),
         tokens=tokens_matches[0],
     )
 
@@ -323,22 +359,24 @@ def resolve_piper_tts_model_files(models_dir: Path | None = None) -> PiperTtsMod
 def ensure_whisper_stt_model(
     models_dir: Path | None = None,
     *,
+    model_name: str = "tiny.en",
     progress_cb: Callable[[str], None] | None = None,
 ) -> WhisperModelFiles:
-    """Download and extract the local sherpa-onnx Whisper tiny.en STT model if missing."""
+    """Download and extract a local sherpa-onnx Whisper STT model if missing."""
+    dir_name, model_url = _get_whisper_spec(model_name)
     root = models_dir if models_dir is not None else PROJECT_ROOT / "models"
     root.mkdir(parents=True, exist_ok=True)
-    model_dir = root / WHISPER_TINY_DIR_NAME
+    model_dir = root / dir_name
     if model_dir.is_dir():
         try:
-            return resolve_whisper_model_files(root)
+            return resolve_whisper_model_files(root, model_name=model_name)
         except FileNotFoundError:
             logger.warning("Incomplete Whisper STT directory found; re-downloading.")
 
-    archive_path = root / f"{WHISPER_TINY_DIR_NAME}.tar.bz2"
+    archive_path = root / f"{dir_name}.tar.bz2"
     try:
         _download_file(
-            WHISPER_TINY_URL,
+            model_url,
             archive_path,
             min_bytes=MIN_WHISPER_ARCHIVE_BYTES,
             timeout_sec=300,
@@ -353,7 +391,7 @@ def ensure_whisper_stt_model(
         if archive_path.exists():
             archive_path.unlink()
 
-    return resolve_whisper_model_files(root)
+    return resolve_whisper_model_files(root, model_name=model_name)
 
 
 def ensure_piper_tts_model(

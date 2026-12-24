@@ -23,7 +23,7 @@ from voice.listener import (
     MicrophoneListener,
     RollingAudioBuffer,
 )
-from voice.stt import BaseSpeechToText, strip_wake_word_prefix
+from voice.stt import BaseSpeechToText, clean_whisper_transcript, strip_wake_word_prefix
 from voice.tts import BaseTextToSpeech, ChimeKind, PiperSherpaTTS, SynthesizedSpeech, generate_chime, play_audio
 from voice.wake_word import (
     BaseWakeWordDetector,
@@ -155,6 +155,8 @@ class VoiceAssistantLoop:
         listener: MicrophoneListener | None = None,
         gate: AudioInputGate | None = None,
         responder: Callable[[str], str] | None = None,
+        stream_responder: Callable[[str], Iterator[str]] | None = None,
+        live_session_handler: Callable[..., object] | None = None,
         wake_phrases: list[str] | None = None,
     ) -> None:
         if stt is None and stt_factory is None:
@@ -186,6 +188,8 @@ class VoiceAssistantLoop:
         )
         self._local_responder = LocalVoiceResponder()
         self.responder = responder if responder is not None else self._local_responder.reply
+        self.stream_responder = stream_responder
+        self.live_session_handler = live_session_handler
         self.wake_phrases = (
             wake_phrases
             if wake_phrases is not None
@@ -263,7 +267,13 @@ class VoiceAssistantLoop:
         if self._tts is not None:
             self._tts.play_chime(kind, gate=self.gate)
         else:
-            play_audio(generate_chime(kind, sample_rate=22050), 22050, gate=self.gate)
+            cd = 0.15 if kind == "wake" else None
+            play_audio(
+                generate_chime(kind, sample_rate=22050),
+                22050,
+                gate=self.gate,
+                cooldown_sec=cd,
+            )
 
     def unload_speech_models(self) -> bool:
         """Unload lazily created STT/TTS models to free RAM during standby."""
@@ -299,18 +309,30 @@ class VoiceAssistantLoop:
             if wake_keyword is not None
             else stt_res.text.strip()
         )
+        command_text = clean_whisper_transcript(command_text)
         if not command_text:
             return None, False
 
         if on_state_change is not None:
             on_state_change("thinking", command_text, None)
 
-        reply_text = self.responder(command_text)
+        if self.stream_responder is not None:
+            def _notify_speaking(partial_text: str) -> None:
+                if on_state_change is not None:
+                    on_state_change("speaking", command_text, partial_text)
 
-        if on_state_change is not None:
-            on_state_change("speaking", command_text, reply_text)
-
-        tts_res = self._get_tts().speak(reply_text, gate=self.gate)
+            reply_text, tts_res = self._get_tts().speak_stream(
+                self.stream_responder(command_text),
+                gate=self.gate,
+                on_chunk_start=_notify_speaking,
+            )
+            if not reply_text:
+                return None, False
+        else:
+            reply_text = self.responder(command_text)
+            if on_state_change is not None:
+                on_state_change("speaking", command_text, reply_text)
+            tts_res = self._get_tts().speak(reply_text, gate=self.gate)
         turn = VoiceTurn(
             wake_keyword=wake_keyword,
             user_text=command_text,
@@ -395,7 +417,53 @@ class VoiceAssistantLoop:
             if on_wake_detected is not None:
                 on_wake_detected(detection)
 
-            if self.settings.wake_chime_enabled:
+            if self.live_session_handler is not None:
+                if self.settings.wake_chime_enabled:
+                    # Play wake chime asynchronously so Gemini Live connects in parallel.
+                    threading.Thread(
+                        target=self._play_chime_fast,
+                        args=("wake",),
+                        name="jarvis-wake-chime",
+                        daemon=True,
+                    ).start()
+                pre_roll_audio = self.pre_roll.snapshot()
+                self.pre_roll.clear()
+                self.detector.reset()
+                remaining_turns = (
+                    None if max_turns is None else max(1, max_turns - len(turns))
+                )
+                live_res = self.live_session_handler(
+                    frame_iter,
+                    gate=self.gate,
+                    pre_roll_audio=pre_roll_audio,
+                    wake_keyword=detection.keyword,
+                    on_state_change=on_state_change,
+                    on_turn=on_turn,
+                    stop_event=stop_event,
+                    max_turns=remaining_turns,
+                )
+                if not getattr(live_res, "fallback_to_local", False):
+                    live_turns = list(getattr(live_res, "turns", ()))
+                    turns.extend(live_turns)
+                    sleep_reason = str(getattr(live_res, "sleep_reason", "followup_timeout"))
+                    if stop_event is None or not stop_event.is_set():
+                        if self.settings.wake_chime_enabled:
+                            self._play_chime_fast("done")
+                        audit_event(
+                            action="voice_standby_entered",
+                            actor="voice",
+                            status="ok",
+                            details={"reason": sleep_reason, "mode": "live"},
+                        )
+                        if on_sleep is not None:
+                            on_sleep(sleep_reason)
+                    self.pre_roll.clear()
+                    self.detector.reset()
+                    if max_turns is not None and len(turns) >= max_turns:
+                        break
+                    continue
+                logger.info("Live voice session unavailable; falling back to local voice pipeline.")
+            elif self.settings.wake_chime_enabled:
                 self._play_chime_fast("wake")
 
             # Pre-warm STT/TTS in the background while the user speaks or pauses.
@@ -460,6 +528,8 @@ class VoiceAssistantLoop:
                 and (max_turns is None or len(turns) < max_turns)
                 and (stop_event is None or not stop_event.is_set())
             ):
+                empty_noise_count = 0
+                max_empty_noise = 2
                 while stop_event is None or not stop_event.is_set():
                     if max_turns is not None and len(turns) >= max_turns:
                         break
@@ -482,8 +552,12 @@ class VoiceAssistantLoop:
                         on_state_change=on_state_change,
                     )
                     if fu_turn is None:
-                        sleep_reason = "no_response"
-                        break
+                        empty_noise_count += 1
+                        if empty_noise_count >= max_empty_noise:
+                            sleep_reason = "no_response"
+                            break
+                        continue
+                    empty_noise_count = 0
                     turns.append(fu_turn)
                     if fu_ended:
                         sleep_reason = "user_exit"

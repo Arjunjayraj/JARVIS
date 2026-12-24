@@ -53,10 +53,11 @@ class AudioInputGate:
         with self._lock:
             self._speaking = True
 
-    def end_speaking(self) -> None:
+    def end_speaking(self, cooldown_sec: float | None = None) -> None:
+        cd = self._cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
         with self._lock:
             self._speaking = False
-            self._cooldown_until = time.monotonic() + self._cooldown_sec
+            self._cooldown_until = time.monotonic() + cd
 
     def is_blocked(self) -> bool:
         with self._lock:
@@ -65,12 +66,12 @@ class AudioInputGate:
             return time.monotonic() < self._cooldown_until
 
     @contextmanager
-    def speaking_context(self) -> Iterator[None]:
+    def speaking_context(self, cooldown_sec: float | None = None) -> Iterator[None]:
         self.begin_speaking()
         try:
             yield
         finally:
-            self.end_speaking()
+            self.end_speaking(cooldown_sec=cooldown_sec)
 
 
 class EnergyVAD:
@@ -350,11 +351,15 @@ class MicrophoneListener:
         timeout_sec: float = 8.0,
         silence_duration_sec: float = 0.75,
         max_utterance_sec: float = 12.0,
+        min_speech_frames: int = 2,
         stop_event: threading.Event | None = None,
         pre_roll: np.ndarray | None = None,
     ) -> CapturedAudio:
         """Collect a single spoken utterance bounded by VAD silence, timeout, or cancellation."""
         frame_sec = self.frame_samples / float(self.sample_rate)
+        min_frames = max(1, int(min_speech_frames))
+        pending_frames: list[np.ndarray] = []
+        speech_frame_count = 0
         recorded: list[np.ndarray] = []
         elapsed_wait = 0.0
         elapsed_record = 0.0
@@ -373,14 +378,22 @@ class MicrophoneListener:
             if not speech_detected:
                 elapsed_wait += frame_sec
                 if is_speech:
-                    speech_detected = True
+                    pending_frames.append(arr.copy())
+                    speech_frame_count += 1
                     peak_rms = max(peak_rms, float(rms))
-                    recorded.append(arr.copy())
-                    elapsed_record += frame_sec
-                    silence_accum = 0.0
-                elif elapsed_wait >= timeout_sec:
-                    timed_out = True
-                    break
+                    if speech_frame_count >= min_frames:
+                        speech_detected = True
+                        recorded.extend(pending_frames)
+                        pending_frames.clear()
+                        elapsed_record = len(recorded) * frame_sec
+                        silence_accum = 0.0
+                else:
+                    pending_frames.clear()
+                    speech_frame_count = 0
+                    peak_rms = 0.0
+                    if elapsed_wait >= timeout_sec:
+                        timed_out = True
+                        break
             else:
                 recorded.append(arr.copy())
                 elapsed_record += frame_sec

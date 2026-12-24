@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Iterable, Literal
 
 import numpy as np
 
@@ -101,7 +101,7 @@ def condition_audio(
     *,
     fade_in_ms: float = 8.0,
     fade_out_ms: float = 12.0,
-    pad_end_ms: float = 80.0,
+    pad_end_ms: float = 40.0,
 ) -> np.ndarray:
     """Remove DC offset, clamp peaks, apply click-free fades, and pad trailing silence."""
     arr = np.ascontiguousarray(np.asarray(samples, dtype=np.float32).reshape(-1))
@@ -128,7 +128,7 @@ def condition_audio(
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
-def _play_via_afplay(samples: np.ndarray, sample_rate: int) -> None:
+def _play_via_afplay(samples: np.ndarray, sample_rate: int) -> bool:
     """Play conditioned float32 audio through macOS native afplay via a 0600 temp WAV."""
     pcm16 = np.clip(np.round(samples * 32767.0), -32768, 32767).astype("<i2")
     tmp = tempfile.NamedTemporaryFile(prefix="jarvis_tts_", suffix=".wav", delete=False)
@@ -141,16 +141,33 @@ def _play_via_afplay(samples: np.ndarray, sample_rate: int) -> None:
             wf.setsampwidth(2)
             wf.setframerate(int(sample_rate))
             wf.writeframes(pcm16.tobytes())
-        proc = subprocess.Popen([str(_AFPLAY_PATH), str(tmp_path)])
-        try:
-            proc.wait()
-        except KeyboardInterrupt:
-            proc.terminate()
+        for attempt in range(2):
+            proc = subprocess.Popen(
+                [str(_AFPLAY_PATH), str(tmp_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
             try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise
+                _out, stderr_bytes = proc.communicate()
+            except KeyboardInterrupt:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise
+            if proc.returncode == 0:
+                return True
+            err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+            logger.warning(
+                "afplay failed (attempt %d/2, rc=%s): %s",
+                attempt + 1,
+                proc.returncode,
+                err_msg or "unknown error",
+            )
+            if attempt == 0:
+                time.sleep(0.15)
+        return False
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -165,8 +182,9 @@ def _play_samples(samples: np.ndarray, sample_rate: int) -> None:
         return
 
     if sys.platform == "darwin" and _AFPLAY_PATH.is_file():
-        _play_via_afplay(conditioned, int(sample_rate))
-        return
+        if _play_via_afplay(conditioned, int(sample_rate)):
+            return
+        logger.warning("Falling back to sounddevice playback after afplay failure.")
 
     import sounddevice as sd
 
@@ -182,13 +200,14 @@ def play_audio(
     sample_rate: int,
     *,
     gate: AudioInputGate | None = None,
+    cooldown_sec: float | None = None,
 ) -> None:
     """Play mono float32 audio through the default output device with optional echo gating."""
     arr = np.ascontiguousarray(np.asarray(samples, dtype=np.float32).reshape(-1))
     if arr.size == 0:
         return
 
-    ctx = gate.speaking_context() if gate is not None else nullcontext()
+    ctx = gate.speaking_context(cooldown_sec=cooldown_sec) if gate is not None else nullcontext()
     with ctx:
         _play_samples(arr, int(sample_rate))
 
@@ -215,6 +234,29 @@ class BaseTextToSpeech(ABC):
     ) -> SynthesizedSpeech:
         """Synthesize and play text aloud with optional half-duplex echo gating."""
 
+    def speak_stream(
+        self,
+        text_chunks: Iterable[str],
+        *,
+        gate: AudioInputGate | None = None,
+        speed: float | None = None,
+        on_chunk_start: Callable[[str], None] | None = None,
+    ) -> tuple[str, SynthesizedSpeech]:
+        """Speak a stream of sentence chunks (default collects and calls speak)."""
+        collected = [part.strip() for part in text_chunks if part and part.strip()]
+        full_text = " ".join(collected)
+        if not full_text:
+            return "", SynthesizedSpeech(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=22050,
+                duration_sec=0.0,
+                inference_ms=0.0,
+                engine=self.engine_name,
+            )
+        if on_chunk_start is not None:
+            on_chunk_start(full_text)
+        return full_text, self.speak(full_text, gate=gate, speed=speed)
+
     def play_chime(
         self,
         kind: ChimeKind = "wake",
@@ -223,7 +265,8 @@ class BaseTextToSpeech(ABC):
     ) -> None:
         """Play a short activation, completion, or error chime."""
         chime = generate_chime(kind, sample_rate=22050)
-        play_audio(chime, 22050, gate=gate)
+        cd = 0.15 if kind == "wake" else None
+        play_audio(chime, 22050, gate=gate, cooldown_sec=cd)
 
 
 class PiperSherpaTTS(BaseTextToSpeech):
@@ -354,6 +397,90 @@ class PiperSherpaTTS(BaseTextToSpeech):
             },
         )
         return speech
+
+    def speak_stream(
+        self,
+        text_chunks: Iterable[str],
+        *,
+        gate: AudioInputGate | None = None,
+        speed: float | None = None,
+        on_chunk_start: Callable[[str], None] | None = None,
+    ) -> tuple[str, SynthesizedSpeech]:
+        """Synthesize and play streamed sentences immediately, overlapping next chunk prep."""
+        iterator = iter(text_chunks)
+        first = ""
+        for part in iterator:
+            cleaned = part.strip() if part else ""
+            if cleaned:
+                first = cleaned
+                break
+        if not first:
+            return "", self.synthesize("", speed=speed)
+
+        def _fetch_and_synth() -> tuple[str, SynthesizedSpeech | None]:
+            for part in iterator:
+                cleaned = part.strip() if part else ""
+                if cleaned:
+                    return cleaned, self.synthesize(cleaned, speed=speed)
+            return "", None
+
+        spoken_parts: list[str] = [first]
+        total_duration = 0.0
+        total_inf_ms = 0.0
+        sr = int(self._tts.sample_rate)
+        ctx = gate.speaking_context() if gate is not None else nullcontext()
+
+        with ctx, ThreadPoolExecutor(max_workers=1) as pool:
+            current_speech = self.synthesize(first, speed=speed)
+            while True:
+                total_duration += current_speech.duration_sec
+                total_inf_ms += current_speech.inference_ms
+                sr = current_speech.sample_rate
+
+                # Overlap pulling + synthesizing the NEXT streamed sentence while CURRENT plays.
+                next_future = pool.submit(_fetch_and_synth)
+
+                if on_chunk_start is not None:
+                    on_chunk_start(" ".join(spoken_parts))
+
+                if current_speech.samples.size > 0:
+                    _play_samples(current_speech.samples, current_speech.sample_rate)
+
+                next_text, next_speech = next_future.result()
+                if not next_text or next_speech is None:
+                    break
+                spoken_parts.append(next_text)
+                current_speech = next_speech
+
+        full_text = " ".join(spoken_parts)
+        summary = SynthesizedSpeech(
+            samples=np.zeros(0, dtype=np.float32),
+            sample_rate=sr,
+            duration_sec=round(total_duration, 3),
+            inference_ms=round(total_inf_ms, 2),
+            engine=self.engine_name,
+        )
+        logger.info(
+            "TTS streamed engine=%s duration=%.2fs inference=%.1fms chars=%d chunks=%d",
+            self.engine_name,
+            summary.duration_sec,
+            summary.inference_ms,
+            len(full_text),
+            len(spoken_parts),
+        )
+        audit_event(
+            action="tts_spoken",
+            actor="voice",
+            status="ok",
+            details={
+                "engine": self.engine_name,
+                "duration_sec": summary.duration_sec,
+                "inference_ms": summary.inference_ms,
+                "char_count": len(full_text),
+                "streamed": True,
+            },
+        )
+        return full_text, summary
 
 
 class MacOSSayTTS(BaseTextToSpeech):

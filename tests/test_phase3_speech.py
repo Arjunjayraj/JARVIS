@@ -270,3 +270,145 @@ def test_condition_audio_removes_clicks_and_pads_tail() -> None:
     assert abs(float(out[-1])) == 0.0
     assert float(np.max(np.abs(out))) <= float(np.float32(0.98))
 
+
+def test_tts_speak_stream_pipelines_sentences_with_gate() -> None:
+    tts = PiperSherpaTTS(cpu_threads=2)
+    gate = AudioInputGate(cooldown_sec=0.1)
+    played_blocked: list[bool] = []
+    started_texts: list[str] = []
+
+    def _fake_play(samples: np.ndarray, sample_rate: int) -> None:
+        played_blocked.append(gate.is_blocked())
+
+    def _chunks():
+        yield "First sentence ready right now."
+        yield "Second sentence streamed behind it."
+
+    with patch("voice.tts._play_samples", side_effect=_fake_play):
+        full_text, res = tts.speak_stream(
+            _chunks(),
+            gate=gate,
+            on_chunk_start=started_texts.append,
+        )
+
+    assert full_text == "First sentence ready right now. Second sentence streamed behind it."
+    assert len(played_blocked) == 2
+    assert all(played_blocked)
+    assert started_texts[0] == "First sentence ready right now."
+    assert started_texts[1] == full_text
+    assert res.duration_sec > 0.5
+
+
+def test_clean_whisper_transcript_filters_hallucinations_and_preserves_speech() -> None:
+    from voice.stt import clean_whisper_transcript
+
+    hallucinations = [
+        "[BLANK_AUDIO]",
+        "[BLANK_AUD",
+        "[ Silence ]",
+        "[ Pause ]",
+        "(clippers buzzing)",
+        "(buzzer",
+        "(muffled speaking",
+        "(mumbling)",
+        "(speaking in foreign language)",
+        "(clicking)",
+        "(clapping)",
+        "   ...  ",
+        "Thank you for watching.",
+        "Thanks for watching!",
+        "Please subscribe",
+    ]
+    for raw in hallucinations:
+        assert clean_whisper_transcript(raw) == "", f"Expected filtered empty for {raw!r}"
+
+    # Mixed tag + real command preserves the command
+    assert clean_whisper_transcript("(cough) what time is it?") == "what time is it"
+    assert clean_whisper_transcript("[BLANK_AUDIO] Open Safari") == "Open Safari"
+
+    # Legitimate short commands and exit phrases must NOT be stripped
+    for valid in ("thank you", "thanks", "bye", "goodbye", "hello", "hi", "yes", "no", "stop"):
+        assert clean_whisper_transcript(valid) == valid
+
+
+def test_capture_utterance_ignores_single_frame_noise_spike() -> None:
+    from voice.listener import MicrophoneListener
+
+    listener = MicrophoneListener(vad=EnergyVAD(min_rms=0.0045))
+    loud = np.full(FRAME_SAMPLES, 0.05, dtype=np.float32)
+    quiet = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+
+    # Single isolated loud frame followed by silence -> NOT speech
+    spike_only = [(quiet, 0.0, False), (loud, 0.05, True)] + [(quiet, 0.0, False)] * 12
+    cap_spike = listener.capture_utterance_from_frames(
+        iter(spike_only), timeout_sec=0.8, silence_duration_sec=0.4, min_speech_frames=2
+    )
+    assert cap_spike.speech_detected is False
+    assert cap_spike.timed_out is True
+
+    # Two consecutive loud frames -> valid speech captured with onset intact
+    real_speech = [(quiet, 0.0, False), (loud, 0.05, True), (loud, 0.05, True)] + [
+        (quiet, 0.0, False)
+    ] * 8
+    cap_real = listener.capture_utterance_from_frames(
+        iter(real_speech), timeout_sec=0.8, silence_duration_sec=0.4, min_speech_frames=2
+    )
+    assert cap_real.speech_detected is True
+    assert cap_real.duration_sec >= 0.4
+
+
+def test_play_samples_retries_afplay_and_falls_back_to_sounddevice() -> None:
+    from unittest.mock import MagicMock
+    from voice import tts as tts_mod
+
+    samples = np.full(2048, 0.1, dtype=np.float32)
+    fail_proc = MagicMock()
+    fail_proc.returncode = 1
+    fail_proc.communicate.return_value = (b"", b"Error: AudioQueueStart failed (35)")
+
+    ok_proc = MagicMock()
+    ok_proc.returncode = 0
+    ok_proc.communicate.return_value = (b"", b"")
+
+    # (a) First afplay fails, retry succeeds -> sounddevice not called
+    with patch("voice.tts.sys.platform", "darwin"), patch(
+        "voice.tts._AFPLAY_PATH"
+    ) as fake_path, patch(
+        "voice.tts.subprocess.Popen", side_effect=[fail_proc, ok_proc]
+    ) as mock_popen, patch("voice.tts.time.sleep") as mock_sleep, patch(
+        "sounddevice.play"
+    ) as mock_sd_play:
+        fake_path.is_file.return_value = True
+        fake_path.__str__.return_value = "/usr/bin/afplay"
+        tts_mod._play_samples(samples, 22050)
+        assert mock_popen.call_count == 2
+        assert mock_sleep.call_count == 1
+        assert mock_sd_play.call_count == 0
+
+    # (b) Both afplay attempts fail -> falls back to sounddevice.play
+    with patch("voice.tts.sys.platform", "darwin"), patch(
+        "voice.tts._AFPLAY_PATH"
+    ) as fake_path, patch(
+        "voice.tts.subprocess.Popen", side_effect=[fail_proc, fail_proc]
+    ) as mock_popen, patch("voice.tts.time.sleep"), patch(
+        "sounddevice.play"
+    ) as mock_sd_play:
+        fake_path.is_file.return_value = True
+        fake_path.__str__.return_value = "/usr/bin/afplay"
+        tts_mod._play_samples(samples, 22050)
+        assert mock_popen.call_count == 2
+        assert mock_sd_play.call_count == 1
+
+
+def test_resolve_whisper_model_unknown_raises() -> None:
+    import pytest
+
+    base_files = resolve_whisper_model_files(model_name="base.en")
+    assert base_files.encoder.name.endswith(".int8.onnx")
+    assert base_files.decoder.name.endswith(".int8.onnx")
+    assert base_files.tokens.is_file()
+
+    with pytest.raises(ValueError, match="Unsupported Whisper model"):
+        resolve_whisper_model_files(model_name="does-not-exist")
+
+

@@ -527,6 +527,7 @@ def run_daemon_mode(
     engine: str | None = None,
     wake_word: str | None = None,
     tts_engine: str | None = None,
+    voice_mode: str | None = None,
     provider: str | None = None,
     offline: bool = False,
     dry_run: bool = False,
@@ -545,6 +546,7 @@ def run_daemon_mode(
         engine=engine,
         wake_word=wake_word,
         tts_engine=tts_engine,
+        voice_mode=voice_mode,
         provider=provider,
         offline=offline,
         dry_run=dry_run,
@@ -867,6 +869,7 @@ def run_voice_assistant(
     wake_word: str | None = None,
     engine: str | None = None,
     tts_engine: str | None = None,
+    voice_mode: str | None = None,
     provider: str | None = None,
     offline: bool = False,
     once: bool = False,
@@ -882,11 +885,12 @@ def run_voice_assistant(
     configure_logging(cfg, enable_console=False)
 
     from automation.macos import MacOSController
-    from core.brain import JarvisBrain, create_llm_provider
+    from core.brain import JarvisBrain, _extract_real_key, create_llm_provider
     from memory.store import MemoryStore
     from ui.hud import HUDController
     from voice.assistant import VoiceAssistantLoop, VoiceTurn
     from voice.listener import MicrophoneError
+    from voice.live_session import GeminiLiveVoiceSession
     from voice.stt import create_stt_engine
     from voice.tts import create_tts_engine
     from voice.wake_word import (
@@ -898,14 +902,23 @@ def run_voice_assistant(
     target_wake = wake_word if wake_word is not None else cfg.wake_word
     target_engine = engine if engine is not None else cfg.wake_word_engine
     target_tts = tts_engine if tts_engine is not None else cfg.tts_engine
+    target_voice_mode = (
+        voice_mode if voice_mode is not None else cfg.voice_mode
+    ).strip().lower()
     use_hud = cfg.hud_enabled if enable_hud is None else bool(enable_hud)
     llm = None if offline else create_llm_provider(cfg, provider_override=provider)
+    gemini_key = None if offline else _extract_real_key(cfg.gemini_api_key)
+    use_live = target_voice_mode == "live" and gemini_key is not None
     auto = MacOSController(cfg, dry_run=dry_run) if enable_automation else None
     hud = HUDController(enabled=use_hud)
     ai_label = (
-        f"{llm.provider_name} ({llm.model_name})"
-        if llm is not None
-        else ("local-offline" if offline else "local-offline (set GEMINI_API_KEY in .env for Gemini AI)")
+        f"gemini-live ({cfg.live_model}, voice={cfg.live_voice}, lang={cfg.live_language_mode})"
+        if use_live
+        else (
+            f"{llm.provider_name} ({llm.model_name})"
+            if llm is not None
+            else ("local-offline" if offline else "local-offline (set GEMINI_API_KEY in .env for Gemini AI)")
+        )
     )
 
     def _on_wake_detected(det: WakeWordDetection) -> None:
@@ -960,12 +973,25 @@ def run_voice_assistant(
                 offline=offline,
                 auto_init_provider=False,
             )
+            live_session = (
+                GeminiLiveVoiceSession(
+                    cfg,
+                    api_key=gemini_key,
+                    memory=memory,
+                    automation=auto,
+                    hud=hud,
+                )
+                if use_live and gemini_key is not None
+                else None
+            )
             loop = VoiceAssistantLoop(
                 cfg,
                 detector=detector,
                 stt_factory=lambda: create_stt_engine(cfg),
                 tts_factory=lambda: create_tts_engine(cfg, engine=target_tts),
                 responder=brain.respond_for_voice,
+                stream_responder=brain.respond_for_voice_stream,
+                live_session_handler=live_session.run_session if live_session is not None else None,
                 wake_phrases=wake_phrases,
             )
             loop.run_live(
@@ -1208,6 +1234,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override text-to-speech engine (used with --voice / --speak / --ask / --chat).",
     )
     parser.add_argument(
+        "--voice-mode",
+        choices=("live", "classic"),
+        default=None,
+        help="Voice conversation engine: 'live' (Gemini Live Audio like Nexus AI) or 'classic' (local Whisper + Piper).",
+    )
+    parser.add_argument(
         "--no-followup",
         action="store_true",
         help="Disable Alexa-style follow-up listening window after a spoken reply.",
@@ -1267,6 +1299,7 @@ def main(argv: list[str] | None = None) -> int:
             engine=args.engine,
             wake_word=args.wake_word,
             tts_engine=args.tts_engine,
+            voice_mode=args.voice_mode,
             provider=args.provider,
             offline=args.offline,
             dry_run=args.dry_run,
@@ -1318,6 +1351,7 @@ def main(argv: list[str] | None = None) -> int:
             wake_word=args.wake_word,
             engine=args.engine,
             tts_engine=args.tts_engine,
+            voice_mode=args.voice_mode,
             provider=args.provider,
             offline=args.offline,
             once=args.once,

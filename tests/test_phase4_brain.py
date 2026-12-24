@@ -280,3 +280,161 @@ def test_cli_phase4_flags_and_ask_offline() -> None:
     assert ask_proc.returncode == 0, ask_proc.stderr
     assert "provider=local" in ask_proc.stdout
     assert "am" in ask_proc.stdout.lower() or "pm" in ask_proc.stdout.lower()
+
+
+def test_brain_fastpath_greetings_go_to_llm_and_streaming_sentences() -> None:
+    from unittest.mock import MagicMock
+
+    cfg = Settings(_env_file=None)
+    fake_provider = MagicMock()
+    fake_provider.provider_name = "gemini"
+    fake_provider.model_name = "gemini-2.5-flash"
+    fake_provider.is_cloud = True
+    fake_provider.generate.return_value = "Hey! I'm here and ready to help."
+    fake_provider.generate_stream.return_value = iter(
+        [
+            "Gravity pulls objects ",
+            "toward each other. ",
+            "It keeps planets ",
+            "in orbit around the sun.",
+        ]
+    )
+
+    brain = JarvisBrain(cfg, provider=fake_provider, auto_init_provider=False)
+
+    # Greetings should get natural AI responses instead of canned local strings.
+    for greeting in ("Hi", "Hello!", "Good morning"):
+        res = brain.ask(greeting, for_voice=True)
+        assert res.provider == "gemini"
+    assert fake_provider.generate.call_count == 3
+
+    # Time/date/status remain instant local fast-paths.
+    local_res = brain.ask("What time is it?", for_voice=True)
+    assert local_res.provider == "local"
+    assert fake_provider.generate.call_count == 3
+
+    chunks = list(brain.respond_for_voice_stream("Hello, explain gravity briefly."))
+    assert fake_provider.generate_stream.call_count == 1
+    assert len(chunks) == 2
+    assert chunks[0] == "Gravity pulls objects toward each other."
+    assert chunks[1] == "It keeps planets in orbit around the sun."
+
+
+def test_brain_injects_live_date_and_untrusted_web_results() -> None:
+    from core.web_search import WebSearchResult
+
+    cfg = Settings(_env_file=None, JARVIS_WEB_SEARCH_ENABLED=True)
+    captured_prompts: list[str] = []
+
+    class _CapturingProvider(BaseLLMProvider):
+        @property
+        def provider_name(self) -> str:
+            return "fake-cloud"
+
+        @property
+        def model_name(self) -> str:
+            return "fake-model"
+
+        @property
+        def is_cloud(self) -> bool:
+            return True
+
+        def generate(self, messages, *, system_prompt: str, max_output_tokens: int = 300) -> str:
+            captured_prompts.append(system_prompt)
+            return "It is sunny and 18 degrees in London."
+
+    def _fake_search(query: str, default_loc: str | None) -> WebSearchResult:
+        return WebSearchResult(
+            source="open-meteo",
+            summary="Weather in London, UK: Clear sky; temperature 18C.",
+            latency_ms=120.0,
+            item_count=1,
+        )
+
+    brain = JarvisBrain(
+        cfg,
+        provider=_CapturingProvider(),
+        web_search_fn=_fake_search,
+        auto_init_provider=False,
+    )
+    res = brain.ask("What is the weather in London?", for_voice=True)
+    assert "sunny" in res.text.lower()
+    assert len(captured_prompts) == 1
+    prompt = captured_prompts[0]
+    assert "Current local date and time:" in prompt
+    assert '<untrusted_web_results source="open-meteo">' in prompt
+    assert "untrusted external data" in prompt
+    assert "Weather in London, UK: Clear sky; temperature 18C." in prompt
+
+
+def test_web_search_helpers_and_privacy_guard() -> None:
+    from core.web_search import (
+        extract_weather_location,
+        fetch_google_news,
+        fetch_weather,
+        lookup_live_info,
+        needs_live_web_info,
+    )
+
+    assert needs_live_web_info("What is the weather in Tokyo?") is True
+    assert needs_live_web_info("Give me the latest AI news today") is True
+    assert needs_live_web_info("Who is the current CEO of Apple?") is True
+    assert needs_live_web_info("Hello") is False
+    assert needs_live_web_info("My API key is AIzaSyFakeKey12345678901234567890 latest news") is False
+    assert extract_weather_location("What is the weather in Bengaluru today?") == "Bengaluru"
+    assert extract_weather_location("London weather") == "London"
+
+    # Sensitive query blocked before hitting network
+    with patch("urllib.request.urlopen") as mock_open:
+        assert lookup_live_info("my password is SecretPassword123 weather in Paris") is None
+        assert mock_open.call_count == 0
+
+    # Mocked Open-Meteo response
+    geo_body = json.dumps(
+        {"results": [{"name": "London", "country": "United Kingdom", "latitude": 51.5, "longitude": -0.1}]}
+    ).encode("utf-8")
+    wx_body = json.dumps(
+        {
+            "current": {
+                "temperature_2m": 11.2,
+                "apparent_temperature": 9.8,
+                "relative_humidity_2m": 74,
+                "weather_code": 2,
+                "wind_speed_10m": 14.0,
+            },
+            "daily": {"temperature_2m_max": [13.0], "temperature_2m_min": [7.0]},
+        }
+    ).encode("utf-8")
+    r1, r2 = MagicMock(), MagicMock()
+    r1.read.return_value = geo_body
+    r1.__enter__.return_value = r1
+    r2.read.return_value = wx_body
+    r2.__enter__.return_value = r2
+
+    with patch("urllib.request.urlopen", side_effect=[r1, r2]):
+        wx = fetch_weather("London")
+    assert wx is not None
+    assert wx.source == "open-meteo"
+    assert "London, United Kingdom" in wx.summary
+    assert "Partly cloudy" in wx.summary
+    assert "11.2°C" in wx.summary
+
+    # Mocked Google News RSS response
+    rss_xml = (
+        '<?xml version="1.0"?><rss><channel><item>'
+        "<title>AI Breakthrough Announced</title>"
+        "<pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate>"
+        "<source>Tech Daily</source>"
+        "</item></channel></rss>"
+    ).encode("utf-8")
+    r_rss = MagicMock()
+    r_rss.read.return_value = rss_xml
+    r_rss.__enter__.return_value = r_rss
+    with patch("urllib.request.urlopen", return_value=r_rss):
+        news = fetch_google_news("AI news")
+    assert news is not None
+    assert news.source == "google-news-rss"
+    assert news.item_count == 1
+    assert "AI Breakthrough Announced" in news.summary
+    assert "Tech Daily" in news.summary
+
